@@ -21,7 +21,13 @@ setup(
         'certifi==2026.10.23',
     ],
     extras_require={
-        'dev': ['pytest==8.4.2', 'pytest-cov==7.1.0'],
+        'dev': ['pytest==8.4.2', 'pytest-cov==7.1.0', 'rdflib>=7.0'],
+        'sparql': ['rdflib>=7.0'],
+    },
+    entry_points={
+        'rdf.plugins.store': [
+            'cogdb = cog.rdf_store:CogStore',
+        ],
     },
     python_requires='>=3.9',
     zip_safe=False,
