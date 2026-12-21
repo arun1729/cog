@@ -19,7 +19,7 @@ setup(
         'simsimd==6.5.16',
         'websocket-client==1.9.0',
         'certifi==2026.10.23',
-        'rdflib>=7.0',
+        'rdflib==7.6.0',
     ],
     extras_require={
         'dev': ['pytest==8.4.2', 'pytest-cov==7.1.0'],
