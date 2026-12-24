@@ -510,9 +510,9 @@ g.load_edgelist("/path/to/edgelist", "people")
 
 ## SPARQL queries
 
-CogDB graphs can be queried with standard [SPARQL 1.1](https://www.w3.org/TR/sparql11-query/) — including joins, FILTER, OPTIONAL, UNION, aggregates and property paths — via an [rdflib](https://rdflib.readthedocs.io/) store adapter, included by default.
+CogDB graphs can be queried and changed with standard SPARQL 1.1 — joins, FILTER, OPTIONAL, UNION, MINUS, subqueries, aggregates, property paths, CONSTRUCT/DESCRIBE, and INSERT/DELETE updates — through an [rdflib](https://rdflib.readthedocs.io/) store adapter, included by default.
 
-Torque and SPARQL query the same storage. A vertex written with `put()` is addressable in SPARQL as an IRI:
+Torque and SPARQL work on the same storage. A vertex written with `put()` is addressable in SPARQL as an IRI:
 
 ```python
 from cog.torque import Graph
@@ -527,7 +527,30 @@ g.sparql("SELECT ?x WHERE { <alice> <follows>+ ?x }")   # property path (transit
 g.sparql("ASK { <alice> <follows> <bob> }")             # {'head': {}, 'boolean': True}
 ```
 
-`sparql()` returns SELECT/ASK results in the [W3C SPARQL JSON results format](https://www.w3.org/TR/sparql11-results-json/), so any standard SPARQL tooling can consume them.
+`sparql()` returns SELECT/ASK results in the [W3C SPARQL JSON results format](https://www.w3.org/TR/sparql11-results-json/), and CONSTRUCT/DESCRIBE results as a list of `(s, p, o)` tuples in N-Triples syntax.
+
+#### Updates
+
+```python
+g.sparql_update("INSERT DATA { <alice> <follows> <carol> }")
+g.sparql_update("DELETE { ?p <status> ?old } INSERT { ?p <status> <active> } WHERE { ?p <status> ?old }")
+g.sparql_update("DELETE WHERE { <alice> <follows> ?anyone }")
+g.v("alice").out("follows").all()                        # Torque sees the result immediately
+```
+
+One request can hold several operations separated by `;`. A request is not atomic: if an operation fails, the ones before it stay applied.
+
+#### Vertex ids that are not IRIs
+
+Torque ids are arbitrary strings, and `<The Matrix>` is not valid SPARQL. Pass such ids as bindings, written the way Torque writes them:
+
+```python
+g.put("The Matrix", "directed by", "Lana Wachowski")
+g.sparql("SELECT ?who WHERE { ?film ?by ?who }",
+         init_bindings={"film": "The Matrix", "by": "directed by"})
+```
+
+Values written with `put()` are IRIs to SPARQL, not literals. To compare them as numbers or strings, convert them in the query: `FILTER(xsd:integer(STR(?year)) > 1990)`.
 
 #### Loading RDF files (Turtle, JSON-LD, RDF/XML, ...)
 
@@ -544,14 +567,31 @@ g.sparql('SELECT ?p WHERE { ?p <http://example.org/age> ?a FILTER(?a > 30) }')
 
 #### Full rdflib access
 
-`g.rdf()` returns a live `rdflib.Graph` view over the CogDB graph for anything rdflib can do — serialization, JSON-LD export, SHACL validation via pySHACL, and so on:
+`g.rdf()` returns a live `rdflib.Graph` view over the CogDB graph for what rdflib can do with a single graph — parsing, serialization, JSON-LD export, and so on:
 
 ```python
 rg = g.rdf()
 rg.serialize("out.ttl", format="turtle")
 ```
 
-The stored-string convention (how IRIs, literals and blank nodes map onto CogDB vertex ids) is documented in `cog/rdf_terms.py`.
+Tools that wrap the graph in an rdflib `Dataset`, such as pySHACL, need a store with named graphs. Hand them an in-memory copy instead:
+
+```python
+import rdflib, pyshacl
+copy = rdflib.Graph()
+copy += g.rdf()
+conforms, report, text = pyshacl.validate(copy, shacl_graph=shapes)
+```
+
+After `g.use("other")`, call `g.rdf()` again; a view taken before the switch raises instead of following it. Serializing to Turtle, N-Triples or RDF/XML needs every vertex id to be a valid IRI.
+
+#### Limits
+
+- A CogDB graph is exposed as a single RDF graph. Queries and updates that address named graphs (`GRAPH`, `FROM NAMED`, `WITH`, `CLEAR ALL`, `CREATE GRAPH`, ...) are refused.
+- Not available in cloud mode.
+- Query evaluation is rdflib's. Known deviations from the standard in rdflib 7.6.0, on any store, include: `p*` returns the start vertex twice when a cycle leads back to it (use `SELECT DISTINCT`); a join with an aggregate subquery is only correct when the subquery is written first; and `!(^p)` is rejected.
+
+The stored-string convention (how IRIs, literals and blank nodes map onto CogDB vertex ids) is documented in `cog/rdf_terms.py`. `python test/benchmark_sparql.py` compares query times with rdflib's in-memory store.
 
 ## Config
 
