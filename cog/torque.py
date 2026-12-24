@@ -418,6 +418,7 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
         # Local mode: switch namespace
         self.graph_name = graph_name
+        self._rdf_graph = None  # rdf() views are per graph; build a new one on demand
         self.cog.create_or_load_namespace(graph_name)
         self.cog.use_namespace(graph_name)
         self.all_predicates = self.cog.list_tables()
@@ -605,6 +606,12 @@ class Graph(EmbeddingMixin, TraversalMixin):
         pred_h = hash_predicate(predicate)
         self._predicate_reverse_lookup_cache[pred_h] = predicate
         self.cog.use_namespace(self.graph_name)
+        if update and not create_new_edge:
+            mg = self._mg.get(pred_h)
+            if mg is not None:
+                # Load vertex1's current targets while disk still has them:
+                # replace_out() needs them to unlink vertex1 from each.
+                mg.get_out(str(vertex1))
         if update:
             if create_new_edge:
                 self.cog.put_new_edge(vertex1, predicate, vertex2)
@@ -682,6 +689,43 @@ class Graph(EmbeddingMixin, TraversalMixin):
         mg = self._mg.get(pred_h)
         if mg is not None:
             mg.remove_edge(str(vertex1), str(vertex2))
+        return self
+
+    def delete_batch(self, triples):
+        """
+        Remove multiple triples efficiently.
+
+        Equivalent to calling delete() for each triple, but each affected
+        adjacency record is rewritten once instead of once per triple, so
+        removing many edges that share a vertex stays linear.
+
+        :param triples: Iterable of (vertex1, predicate, vertex2) tuples
+        :return: self for method chaining
+
+        Example:
+            g.delete_batch([
+                ("alice", "follows", "bob"),
+                ("alice", "follows", "charlie")
+            ])
+        """
+        if self._cloud:
+            for v1, pred, v2 in triples:
+                self._cloud_client.mutate_delete(v1, pred, v2)
+            return self
+        by_predicate = {}
+        for v1, pred, v2 in triples:
+            by_predicate.setdefault(pred, []).append((v1, v2))
+        self.cog.use_namespace(self.graph_name)
+        self.cog.begin_batch()
+        try:
+            for pred, edges in by_predicate.items():
+                self.cog.delete_edges(pred, edges)
+                mg = self._mg.get(hash_predicate(pred))
+                if mg is not None:
+                    for v1, v2 in edges:
+                        mg.remove_edge(str(v1), str(v2))
+        finally:
+            self.cog.end_batch()
         return self
 
     def drop(self, *args):
@@ -899,7 +943,13 @@ class Graph(EmbeddingMixin, TraversalMixin):
         key_fn = out_nodes if direction == 'out' else in_nodes
         record = table.indexer.get(key_fn(node_id), table.store)
         if record is not None:
-            return record.value
+            value = record.value
+            if isinstance(value, str):
+                # Single-value record (written by put_new_edge): callers
+                # iterate the result, and iterating a bare string would
+                # yield its characters as neighbors.
+                return (value,)
+            return value
         return None
 
     def __adjacent_vertices(self, vertex, predicates, direction='out'):
@@ -1411,7 +1461,7 @@ class Graph(EmbeddingMixin, TraversalMixin):
         from cog.export import export_triples
         return export_triples(self, filepath, fmt=fmt, strict=strict)
 
-    # === RDF / SPARQL (optional, requires rdflib) ===
+    # === RDF / SPARQL ===
 
     def rdf(self):
         """
@@ -1421,6 +1471,11 @@ class Graph(EmbeddingMixin, TraversalMixin):
         triples added through rdflib (e.g. rdf().parse(...)) are visible to
         Torque traversals and vice versa. Term conversion rules are
         documented in cog.rdf_terms.
+
+        The view belongs to the graph this handle is using when rdf() is
+        called. After use() switches the handle to another graph, call rdf()
+        again: a view obtained before the switch raises rather than quietly
+        reading and writing the new graph.
 
         :return: An rdflib.Graph backed by this CogDB graph.
 
@@ -1450,6 +1505,13 @@ class Graph(EmbeddingMixin, TraversalMixin):
                 identifier=rdflib.URIRef("cogdb:{}".format(self.graph_name)))
         return self._rdf_graph
 
+    @staticmethod
+    def _sparql_bindings(init_bindings):
+        if not init_bindings:
+            return {}
+        from cog.rdf_terms import to_term
+        return {name: to_term(value) for name, value in init_bindings.items()}
+
     def sparql(self, query, init_bindings=None, init_ns=None):
         """
         Run a SPARQL 1.1 query against this graph.
@@ -1457,8 +1519,20 @@ class Graph(EmbeddingMixin, TraversalMixin):
         Torque-written vertices are addressable as IRIs: g.put("alice",
         "follows", "bob") matches the pattern { <alice> <follows> ?x }.
 
+        A vertex id that is not a well-formed IRI — "The Matrix", "New York"
+        — cannot be written inline, because <The Matrix> is not valid SPARQL.
+        Pass it as an initial binding instead:
+
+            g.sparql("SELECT ?o WHERE { ?film ?p ?o }",
+                     init_bindings={"film": "The Matrix"})
+
         :param query: SPARQL query string (SELECT, ASK, CONSTRUCT, DESCRIBE).
-        :param init_bindings: Optional dict of initial variable bindings.
+                      Use sparql_update() for INSERT/DELETE requests.
+        :param init_bindings: Optional dict of variable name -> value. A
+                      value is an rdflib term, or a plain string naming a
+                      vertex the way Torque does ("alice"). Literals can be
+                      given in N-Triples form ('"chat"@fr') or as
+                      rdflib.Literal.
         :param init_ns: Optional dict of prefix -> namespace for the query.
         :return: SELECT/ASK: dict in W3C SPARQL 1.1 JSON Results format
                  (https://www.w3.org/TR/sparql11-results-json/).
@@ -1471,13 +1545,46 @@ class Graph(EmbeddingMixin, TraversalMixin):
             #  'results': {'bindings': [{'x': {'type': 'uri', 'value': 'bob'}}]}}
         """
         result = self.rdf().query(
-            query, initBindings=init_bindings or {}, initNs=init_ns or {})
+            query, initBindings=self._sparql_bindings(init_bindings),
+            initNs=init_ns or {})
         if result.type in ("SELECT", "ASK"):
             data = result.serialize(format="json")
             if isinstance(data, bytes):
                 data = data.decode("utf-8")
             return json.loads(data)
-        return [(s.n3(), p.n3(), o.n3()) for s, p, o in result]
+        from cog.rdf_terms import term_to_n3
+        return [(term_to_n3(s), term_to_n3(p), term_to_n3(o))
+                for s, p, o in result]
+
+    def sparql_update(self, update, init_bindings=None, init_ns=None):
+        """
+        Run a SPARQL 1.1 Update request against this graph.
+
+        Supports INSERT DATA, DELETE DATA, DELETE WHERE, DELETE/INSERT ...
+        WHERE and CLEAR DEFAULT. One request may hold several operations
+        separated by ';'; they run in order. Changes are visible to Torque
+        immediately.
+
+        A request is not atomic. If an operation fails, the operations before
+        it — and whatever the failing one had already written — stay applied.
+
+        :param update: SPARQL Update request string.
+        :param init_bindings: Optional dict of variable name -> value, as for
+                      sparql().
+        :param init_ns: Optional dict of prefix -> namespace for the request.
+        :return: self for method chaining.
+
+        Example:
+            g.sparql_update('INSERT DATA { <alice> <follows> <bob> }')
+            g.sparql_update(
+                'DELETE { ?p <status> ?old } INSERT { ?p <status> <active> } '
+                'WHERE { ?p <status> ?old }')
+            g.v("alice").out("follows").all()   # {'result': [{'id': 'bob'}]}
+        """
+        self.rdf().update(
+            update, initBindings=self._sparql_bindings(init_bindings),
+            initNs=init_ns or {})
+        return self
 
     def load_rdf(self, source, format=None):
         """

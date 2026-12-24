@@ -455,6 +455,48 @@ class Cog:
             else:
                 self.use_table(predicate_hashed).delete(in_nodes(vertex2))
 
+    def delete_edges(self, predicate, edges):
+        """
+        Deletes many edges of one predicate, in both directions.
+
+        delete_edge() rewrites the whole adjacency record of both endpoints
+        for every edge it removes, so removing d edges that share an endpoint
+        costs O(d^2) writes. This groups the edges by endpoint and rewrites
+        each affected record once.
+
+        :param predicate: edge predicate
+        :param edges: iterable of (vertex1, vertex2) pairs
+        :return:
+        """
+        predicate_hashed = hash_predicate(predicate)
+        if predicate_hashed not in (self.namespaces.get(self.current_namespace) or {}):
+            return  # no such predicate: nothing to delete, and no table to create
+
+        out_removed = {}
+        in_removed = {}
+        for vertex1, vertex2 in edges:
+            out_removed.setdefault(vertex1, set()).add(vertex2)
+            in_removed.setdefault(vertex2, set()).add(vertex1)
+
+        self.use_table(predicate_hashed)
+        for key_fn, removed in ((out_nodes, out_removed), (in_nodes, in_removed)):
+            for vertex, gone in removed.items():
+                key = key_fn(vertex)
+                record = self.get(key)
+                if not record:
+                    continue
+                if record.value_type == 'l' or record.value_type == 'u':
+                    remaining = [v for v in record.value if v not in gone]
+                    if len(remaining) == len(record.value):
+                        continue  # none of this record's edges are being removed
+                elif record.value in gone:
+                    remaining = []  # single-value record holding a removed edge
+                else:
+                    continue
+                self.delete(key)
+                for v in remaining:
+                    self.put_set(Record(key, v))
+
     def put_node(self, vertex1, predicate, vertex2):
         """
          Graph method
