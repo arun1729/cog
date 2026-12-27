@@ -427,6 +427,269 @@ def test_modify_is_one_delete_batch_and_one_insert_batch(graph):
     assert len(g.triples()) == 200
 
 
+# ---------------------------------------------------------------- a write that fails or is cut short
+#
+# Storage failures are injected by making Graph.put_batch / Graph.delete_batch
+# raise, which is what a full disk, an exhausted descriptor limit or an
+# interrupt looks like to the store.
+
+MOVE = "DELETE { ?s <name> ?o } INSERT { ?s <label> ?o } WHERE { ?s <name> ?o }"
+MOVE_TO_TWO = "DELETE { ?s <name> ?o } INSERT { ?s <label> ?o . ?s <seen> ?o } WHERE { ?s <name> ?o }"
+
+
+def named(g, predicate):
+    return sorted((s, o) for s, p, o in g.triples() if p == predicate)
+
+
+def test_a_write_error_in_the_middle_of_a_request_is_raised(graph):
+    """Buffered writes are applied when the next read needs them. When that
+    read is made by the join planner (a WHERE clause of two or more
+    patterns) and the write fails, the request must fail: a planning failure
+    may be worked around, a lost write may not."""
+    g = graph
+    g.put("a", "p", "b")
+    with mock.patch.object(g, "put_batch", side_effect=OSError(28, "No space left on device")):
+        with pytest.raises(OSError):
+            g.sparql_update("INSERT DATA { <c> <p> <d> } ; "
+                            "INSERT { ?s <q> ?z } WHERE { ?s <p> ?y . ?y <p> ?z }")
+    store = g.rdf().store
+    assert store._pending == {} and store._buffering == 0
+    assert g.triples() == [("a", "p", "b")]
+    # the same request succeeds once the storage does, so nothing was left half done
+    g.sparql_update("INSERT DATA { <c> <p> <d> } ; INSERT { ?s <q> ?z } WHERE { ?s <p> ?y . ?y <p> ?z }")
+    assert sorted(g.triples()) == [("a", "p", "b"), ("c", "p", "d")]
+
+
+def test_a_write_error_while_a_query_is_planned_is_raised(graph):
+    """The same through a query issued inside an update's evaluation: the
+    planner applies pending writes before it reads fan-outs."""
+    g = graph
+    g.put_batch([("a", "p", "b"), ("b", "p", "c")])
+    store = g.rdf().store
+    store._buffer(("x", "p", "y"), True)
+    with mock.patch.object(g, "put_batch", side_effect=OSError(24, "Too many open files")):
+        with pytest.raises(OSError):
+            g.sparql("SELECT ?z WHERE { ?s <p> ?y . ?y <p> ?z }")
+    assert store._pending == {}
+
+
+def test_a_modify_writes_the_new_triples_before_it_removes_the_old(graph):
+    """DELETE/INSERT moves values. Written in this order, a request that is
+    cut short leaves a value under the old predicate, the new one or both,
+    never under neither."""
+    g = graph
+    g.put_batch([("s%d" % i, "name", "n%d" % i) for i in range(40)])
+    order = []
+    put_batch, delete_batch = g.put_batch, g.delete_batch
+    with mock.patch.object(g, "put_batch", side_effect=lambda t: (order.append("put"), put_batch(t))[1]), \
+            mock.patch.object(g, "delete_batch", side_effect=lambda t: (order.append("delete"), delete_batch(t))[1]):
+        g.sparql_update(MOVE)
+    assert order == ["put", "delete"]
+    assert named(g, "name") == [] and len(named(g, "label")) == 40
+
+
+def test_a_modify_cut_short_while_inserting_loses_no_value(graph):
+    g = graph
+    rows = [("s%d" % i, "n%d" % i) for i in range(40)]
+    g.put_batch([(s, "name", o) for s, o in rows])
+    with mock.patch.object(g, "put_batch", side_effect=OSError(28, "No space left on device")):
+        with pytest.raises(OSError):
+            g.sparql_update(MOVE)
+    assert named(g, "name") == sorted(rows) and named(g, "label") == []
+    g.sparql_update(MOVE)  # running the request again completes it
+    assert named(g, "name") == [] and named(g, "label") == sorted(rows)
+
+
+def test_a_modify_cut_short_while_deleting_loses_no_value(graph):
+    g = graph
+    rows = [("s%d" % i, "n%d" % i) for i in range(40)]
+    g.put_batch([(s, "name", o) for s, o in rows])
+    with mock.patch.object(g, "delete_batch", side_effect=OSError(28, "No space left on device")):
+        with pytest.raises(OSError):
+            g.sparql_update(MOVE)
+    assert named(g, "name") == sorted(rows) and named(g, "label") == sorted(rows)
+    g.sparql_update(MOVE)
+    assert named(g, "name") == [] and named(g, "label") == sorted(rows)
+
+
+@pytest.mark.parametrize("limit", [5, 7, 8])
+@pytest.mark.parametrize("request_text,replacements", [(MOVE, 1), (MOVE_TO_TWO, 2)], ids=["one-insert", "two-inserts"])
+def test_an_early_flush_keeps_a_removal_with_its_replacement(graph, monkeypatch, request_text, replacements, limit):
+    """A request larger than the buffer is applied in several batches. No
+    batch may remove a value before everything that replaces it has been
+    written, wherever the buffer happens to fill."""
+    monkeypatch.setattr(cog.rdf_store, "PENDING_WRITES_LIMIT", limit)
+    g = graph
+    g.put_batch([("s%d" % i, "name", "n%d" % i) for i in range(40)])
+    written, removed_too_early = {}, []
+    put_batch, delete_batch = g.put_batch, g.delete_batch
+
+    def put(triples):
+        for s, _, o in triples:
+            written[(s, o)] = written.get((s, o), 0) + 1
+        return put_batch(triples)
+
+    def delete(triples):
+        removed_too_early.extend(t for t in triples if written.get((t[0], t[2]), 0) < replacements)
+        return delete_batch(triples)
+
+    with mock.patch.object(g, "put_batch", side_effect=put) as puts, \
+            mock.patch.object(g, "delete_batch", side_effect=delete):
+        g.sparql_update(request_text)
+    assert puts.call_count > 1  # the request really was split
+    assert removed_too_early == []
+    assert named(g, "name") == [] and len(named(g, "label")) == 40
+
+
+@pytest.mark.parametrize("deletes_before", [3, 9, 10, 11, 23])
+def test_an_early_flush_after_many_deletes_keeps_the_next_replacement_whole(graph, monkeypatch, deletes_before):
+    """Solutions that only remove give the buffer no point between two
+    solutions to flush at, so it is flushed when it reaches twice its limit.
+    That flush must not fall between the removal and the additions of the
+    first solution that does insert."""
+    monkeypatch.setattr(cog.rdf_store, "PENDING_WRITES_LIMIT", 5)
+    g = graph
+    rows = deletes_before + 6
+    g.put_batch([("s%d" % i, "name", "n%d" % i) for i in range(rows)])
+    written, removed_too_early = {}, []
+    put_batch, delete_batch = g.put_batch, g.delete_batch
+
+    def put(triples):
+        for s, _, o in triples:
+            written[(s, o)] = written.get((s, o), 0) + 1
+        return put_batch(triples)
+
+    def delete(triples):
+        removed_too_early.extend((s, p, o) for s, p, o in triples
+                                 if int(s[1:]) >= deletes_before and written.get((s, o), 0) < 2)
+        return delete_batch(triples)
+
+    store = g.rdf().store
+    with mock.patch.object(g, "put_batch", side_effect=put), mock.patch.object(g, "delete_batch", side_effect=delete):
+        # the writes rdflib makes for DELETE { ?s <name> ?o } INSERT { ?s <label> ?o . ?s <seen> ?o },
+        # where the first solutions have nothing to insert
+        for i in range(rows):
+            store._buffer(("s%d" % i, "name", "n%d" % i), False)
+            if i >= deletes_before:
+                store._buffer(("s%d" % i, "label", "n%d" % i), True)
+                store._buffer(("s%d" % i, "seen", "n%d" % i), True)
+            assert len(store._pending) <= 15  # three times the limit at most
+        store._flush()
+    assert removed_too_early == []
+    assert named(g, "name") == [] and len(named(g, "label")) == len(named(g, "seen")) == 6
+
+
+def test_a_long_run_of_additions_after_a_removal_is_still_flushed(graph, monkeypatch):
+    """One removal followed by many additions (DELETE DATA ; INSERT DATA in
+    one request) must not hold every addition in memory."""
+    monkeypatch.setattr(cog.rdf_store, "PENDING_WRITES_LIMIT", 10)
+    g = graph
+    g.put("old", "p", "o")
+    inserts = " . ".join("<s%d> <p> <o>" % i for i in range(95))
+    largest = []
+    store = g.rdf().store
+    buffer = store._buffer
+
+    def watched(triple, add):
+        largest.append(len(store._pending))
+        return buffer(triple, add)
+
+    with mock.patch.object(store, "_buffer", side_effect=watched):
+        g.sparql_update("DELETE DATA { <old> <p> <o> } ; INSERT DATA { %s }" % inserts)
+    assert max(largest) <= 30
+    assert len(g.triples()) == 95 and ("old", "p", "o") not in g.triples()
+
+
+def test_a_write_error_inside_a_silent_operation_is_raised(graph):
+    """rdflib discards every exception raised while it evaluates an
+    operation marked SILENT. A buffered write of an earlier operation that
+    fails there is still a failed write, and the request must say so."""
+    g = graph
+    g.put("a", "p", "b")
+    with mock.patch.object(g, "put_batch", side_effect=OSError(28, "No space left on device")):
+        with pytest.raises(OSError):
+            g.sparql_update("INSERT DATA { <c> <p> <d> } ; CLEAR SILENT DEFAULT")
+    store = g.rdf().store
+    assert store._pending == {} and store._buffering == 0 and store._write_error is None
+    g.sparql_update("INSERT DATA { <e> <p> <f> }")  # the failure does not follow into the next request
+    assert sorted(g.triples()) == [("a", "p", "b"), ("e", "p", "f")]
+
+
+@pytest.mark.parametrize("memory_view", [True, False], ids=["memview", "disk"])
+def test_replacing_the_value_of_a_single_value_edge(memory_view):
+    """put(..., update=True, create_new_edge=True) stores an edge as a
+    single-value record. A DELETE/INSERT that replaces its value writes the
+    new value first, next to the old one, and has to leave only the new one
+    behind, on either end of the edge."""
+    home = HOME + "/single-value"
+    shutil.rmtree(home, ignore_errors=True)
+
+    def open_graph(view):
+        config = CogConfig(COG_HOME="home", COG_PATH_PREFIX=home)
+        config.CUSTOM_COG_DB_PATH = None
+        return Graph("g", config=config, use_memory_view=view)
+
+    g = open_graph(memory_view)
+    g.put("alice", "manager", "bob", update=True, create_new_edge=True)
+    g.put("zed", "manager", "wim", update=True, create_new_edge=True)
+    g.sparql_update("DELETE { <alice> <manager> ?o } INSERT { <alice> <manager> <carol> } "
+                    "WHERE { <alice> <manager> ?o }")
+    assert out_ids(g, "alice", "manager") == ["carol"]
+    g.sparql_update("DELETE { ?s <manager> <wim> } INSERT { <yan> <manager> <wim> } WHERE { ?s <manager> <wim> }")
+    g.close()
+    expected = [("alice", "manager", "carol"), ("yan", "manager", "wim")]
+    for view in (True, False):
+        g = open_graph(view)
+        assert sorted(g.triples()) == expected
+        found = g.sparql("SELECT ?s ?o WHERE { ?s <manager> ?o }")["results"]["bindings"]
+        assert sorted((b["s"]["value"], b["o"]["value"]) for b in found) == [("alice", "carol"), ("yan", "wim")]
+        assert out_ids(g, "zed", "manager") == []
+        g.close()
+    shutil.rmtree(home, ignore_errors=True)
+
+
+def test_a_large_delete_is_still_applied_in_bounded_batches(graph, monkeypatch):
+    """Removals alone never complete a pair, so they are flushed when the
+    buffer reaches twice its limit: memory stays bounded."""
+    monkeypatch.setattr(cog.rdf_store, "PENDING_WRITES_LIMIT", 10)
+    g = graph
+    g.put_batch([("s%d" % i, "p", "o%d" % i) for i in range(65)])
+    removes = " . ".join("<s%d> <p> <o%d>" % (i, i) for i in range(65))
+    with mock.patch.object(g, "delete_batch", wraps=g.delete_batch) as delete_batch:
+        g.sparql_update("DELETE DATA { %s }" % removes)
+    assert [len(call[0][0]) for call in delete_batch.call_args_list] == [20, 20, 20, 5]
+    assert g.triples() == []
+
+
+@pytest.mark.parametrize("memory_view", [True, False], ids=["memview", "disk"])
+def test_inserting_next_to_a_single_value_edge(memory_view):
+    """INSERT DATA on a vertex whose edge is a single-value record adds to
+    it; it used to leave the whole predicate unreadable after a reopen."""
+    home = HOME + "/single-value-insert"
+    shutil.rmtree(home, ignore_errors=True)
+
+    def open_graph(view):
+        config = CogConfig(COG_HOME="home", COG_PATH_PREFIX=home)
+        config.CUSTOM_COG_DB_PATH = None
+        return Graph("g", config=config, use_memory_view=view)
+
+    g = open_graph(memory_view)
+    g.put("alice", "manager", "bob", update=True, create_new_edge=True)
+    g.close()
+    g = open_graph(memory_view)
+    g.sparql_update("INSERT DATA { <alice> <manager> <carol> . <dan> <manager> <bob> }")
+    g.close()
+    expected = [("alice", "bob"), ("alice", "carol"), ("dan", "bob")]
+    for view in (True, False):
+        g = open_graph(view)
+        found = g.sparql("SELECT ?s ?o WHERE { ?s <manager> ?o }")["results"]["bindings"]
+        assert sorted((b["s"]["value"], b["o"]["value"]) for b in found) == expected
+        assert out_ids(g, "alice", "manager") == ["bob", "carol"]
+        assert sorted(r["id"] for r in g.v("bob").inc("manager").all()["result"]) == ["alice", "dan"]
+        g.close()
+    shutil.rmtree(home, ignore_errors=True)
+
+
 def test_buffer_is_flushed_when_it_fills(graph, monkeypatch):
     monkeypatch.setattr(cog.rdf_store, "PENDING_WRITES_LIMIT", 10)
     g = graph

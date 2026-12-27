@@ -68,7 +68,7 @@ CANONICAL = [
     (Literal("chat"), '"chat"'),
     (Literal(""), '""'),
     (Literal("chat", lang="fr"), '"chat"@fr'),
-    (Literal("x", lang="zh-Hant-TW"), '"x"@zh-Hant-TW'),
+    (Literal("x", lang="zh-hant-tw"), '"x"@zh-hant-tw'),
     (Literal(42), '"42"^^<http://www.w3.org/2001/XMLSchema#integer>'),
     (Literal(True), '"true"^^<http://www.w3.org/2001/XMLSchema#boolean>'),
     (Literal("x", datatype=XSD.string), '"x"^^<http://www.w3.org/2001/XMLSchema#string>'),
@@ -105,7 +105,7 @@ def test_limit_an_iri_spelled_like_a_literal_or_blank_node_collides():
 
 
 # Strings that start like a literal but are not what encode_term() writes.
-NOT_CANONICAL = ['"tab\\there"', '"\\u0041"', '"unterminated', '"a"b"', '"x"@', '"x"@not a tag', '"x"^^<',
+NOT_CANONICAL = ['"tab\\there"', '"\\u0041"', '"unterminated', '"a"b"', '"x"@', '"x"@not a tag', '"x"@EN', '"x"^^<',
                  '"x"^^http://no/brackets', '"raw\nnewline"', '"x"suffix', '"', "'single'", '"x"@en^^<http://dt>']
 
 
@@ -147,7 +147,9 @@ def test_codec_round_trips_random_terms():
         back = decode_term(stored)
         assert type(back) is type(term) and back == term, (term, stored, back)
         if isinstance(term, Literal):
-            assert (str(back), back.language, back.datatype) == (str(term), term.language, term.datatype)
+            # the tag comes back in lower case, its form in the value space (RDF 1.1 Concepts, 3.3)
+            language = term.language.lower() if term.language else term.language
+            assert (str(back), back.language, back.datatype) == (str(term), language, term.datatype)
 
     for _ in range(3000):
         check(Literal(text()))
@@ -177,6 +179,40 @@ def test_decoding_a_vertex_id_logs_nothing(caplog):
             term = decode_term(stored)
             assert type(term) is URIRef and str(term) == stored
     assert caplog.records == []
+
+
+def test_language_tags_are_stored_in_lower_case():
+    """Language tags are case-insensitive and their value space is lower
+    case (RDF 1.1 Concepts, section 3.3), so "x"@EN and "x"@en are one term
+    and must be one stored string."""
+    assert encode_term(Literal("x", lang="EN")) == encode_term(Literal("x", lang="en")) == '"x"@en'
+    assert encode_term(Literal("colour", lang="en-GB")) == '"colour"@en-gb'
+    back = decode_term('"colour"@en-gb')
+    assert back == Literal("colour", lang="en-GB") and back.language == "en-gb"
+    # A vertex id written by hand with an upper-case tag is not a string
+    # encode_term() writes, so, like every other look-alike, it is an IRI.
+    assert type(decode_term('"x"@EN')) is URIRef and encode_term(decode_term('"x"@EN')) == '"x"@EN'
+    # A query argument given in N-Triples form names the literal, whatever
+    # the case of its tag.
+    assert to_term('"x"@EN') == Literal("x", lang="en") and encode_term(to_term('"x"@EN')) == '"x"@en'
+    assert to_term('"colour"@en-GB').language == "en-gb"
+    assert to_term('"x"@en') == Literal("x", lang="en")
+
+
+# Vertex ids that look like a tagged literal and are not one: a tag rdflib
+# rejects, or text with an escape the codec never writes.
+TAGGED_LOOK_ALIKES = ['"Great product"@JohnDoe42', '"x"@EN-', '"tab\\there"@EN', '"x"@EN--ltr']
+
+
+@pytest.mark.parametrize("vertex", TAGGED_LOOK_ALIKES, ids=repr)
+def test_a_vertex_id_that_only_looks_like_a_tagged_literal_is_left_alone(vertex):
+    term = to_term(vertex)
+    assert type(term) is URIRef and encode_term(term) == vertex
+    g = open_graph()
+    g.put(vertex, "said by", "someone")
+    found = g.sparql("SELECT ?o WHERE { ?s ?p ?o }", init_bindings={"s": vertex})["results"]["bindings"]
+    assert [b["o"]["value"] for b in found] == ["someone"]
+    g.close()
 
 
 def test_to_term_and_term_to_n3():
@@ -270,6 +306,122 @@ def test_load_rdf_formats(memory_view, tmp_path):
     assert sorted(r["id"] for r in g.v("http://example.org/a").out("http://example.org/p").all()["result"]) == [
         "http://example.org/b"]
     assert g.sparql(PREFIX + "SELECT ?o WHERE { ex:c ex:p ?o }")["results"]["bindings"][0]["o"]["value"] == "two\nlines"
+    g.close()
+
+
+@MODES
+def test_a_language_tag_matches_whatever_its_case(memory_view):
+    """One literal, however its tag is written when it is stored, matched,
+    joined on or deleted."""
+    g = open_graph(memory_view=memory_view)
+    g.sparql_update(PREFIX + 'INSERT DATA { ex:doc1 ex:label "colour"@en-GB . ex:doc2 ex:label "colour"@EN-gb . '
+                             'ex:doc3 ex:label "x"@EN , "x"@en }')
+    assert len(g.rdf()) == 3  # doc3 has one label, written twice
+
+    def subjects(query, **kwargs):
+        return sorted(b["s"]["value"].rsplit("/", 1)[1] for b in g.sparql(PREFIX + query, **kwargs)["results"]["bindings"])
+
+    for tag in ("en-GB", "en-gb", "EN-GB"):
+        assert subjects('SELECT ?s WHERE { ?s ex:label "colour"@%s }' % tag) == ["doc1", "doc2"]
+    assert subjects('SELECT ?s WHERE { ?s ex:label ?l }', init_bindings={"l": '"colour"@En-Gb'}) == ["doc1", "doc2"]
+    assert subjects('SELECT ?s WHERE { ?s ex:label ?l }', init_bindings={"l": Literal("colour", lang="EN-GB")}) == [
+        "doc1", "doc2"]
+    assert subjects("SELECT ?s WHERE { ex:doc1 ex:label ?l . ?s ex:label ?l FILTER(?s != ex:doc1) }") == ["doc2"]
+    labels = g.sparql(PREFIX + "SELECT ?l WHERE { ex:doc1 ex:label ?l }")["results"]["bindings"]
+    assert [(b["l"]["value"], b["l"]["xml:lang"]) for b in labels] == [("colour", "en-gb")]
+    assert g.sparql(PREFIX + 'ASK { ex:doc3 ex:label "x"@En }')["boolean"] is True
+    # LANG() gives the stored tag, which is lower case: an exact comparison
+    # needs a lower-case string, and langMatches() takes either.
+    assert subjects('SELECT ?s WHERE { ?s ex:label ?l FILTER(LANG(?l) = "en-gb") }') == ["doc1", "doc2"]
+    assert subjects('SELECT ?s WHERE { ?s ex:label ?l FILTER(LANG(?l) = "en-GB") }') == []
+    assert subjects('SELECT ?s WHERE { ?s ex:label ?l FILTER(langMatches(LANG(?l), "en-GB")) }') == ["doc1", "doc2"]
+    assert subjects('SELECT ?s WHERE { ?s ex:label ?l FILTER(langMatches(LANG(?l), "EN")) }') == ["doc1", "doc2", "doc3"]
+    g.sparql_update(PREFIX + 'DELETE DATA { ex:doc1 ex:label "colour"@EN-GB }')
+    assert subjects('SELECT ?s WHERE { ?s ex:label "colour"@en-gb }') == ["doc2"]
+    g.rdf().remove((EX.doc2, EX.label, Literal("colour", lang="En-gB")))
+    assert subjects('SELECT ?s WHERE { ?s ex:label "colour"@en-gb }') == []
+    g.close()
+
+
+NAMED_GRAPH_DOCUMENTS = {
+    "data.nq": '<http://example.org/a> <http://example.org/p> <http://example.org/b> <http://example.org/g1> .\n'
+               '<http://example.org/c> <http://example.org/p> <http://example.org/d> .\n',
+    "data.trig": '@prefix ex: <http://example.org/> . ex:g1 { ex:a ex:p ex:b . } ex:c ex:p ex:d .',
+    "data.jsonld": '{"@id": "http://example.org/g1", "@graph": [{"@id": "http://example.org/a", '
+                   '"http://example.org/p": {"@id": "http://example.org/b"}}]}',
+}
+
+
+# rdflib 7.6.0's own quad parsers warn about their use of deprecated rdflib classes.
+QUAD_PARSERS = pytest.mark.filterwarnings("ignore:Dataset.default_context is deprecated",
+                                          "ignore:ConjunctiveGraph is deprecated")
+
+
+@MODES
+@QUAD_PARSERS
+@pytest.mark.parametrize("name", sorted(NAMED_GRAPH_DOCUMENTS))
+def test_load_rdf_refuses_a_document_with_named_graphs(memory_view, name, tmp_path):
+    """A CogDB graph is one RDF graph. A statement in a named graph cannot be
+    kept as such, and loading only the rest would drop it without a word, so
+    the document is refused whole and nothing is written."""
+    document = tmp_path / name
+    document.write_text(NAMED_GRAPH_DOCUMENTS[name], encoding="utf-8")
+    g = open_graph(memory_view=memory_view)
+    g.put("x", "y", "z")
+    with pytest.raises(ValueError, match="named graph") as refused:
+        g.load_rdf(str(document))
+    assert "http://example.org/g1" in str(refused.value)
+    assert g.triples() == [("x", "y", "z")]
+    g.close()
+
+
+@QUAD_PARSERS
+def test_the_advice_in_the_refusal_loads_every_graph_of_the_document(tmp_path):
+    document = tmp_path / "data.nq"
+    document.write_text(NAMED_GRAPH_DOCUMENTS["data.nq"], encoding="utf-8")
+    g = open_graph()
+    with pytest.raises(ValueError) as refused:
+        g.load_rdf(str(document))
+    assert "rg.addN((s, p, o, rg) for s, p, o, _ in ds.quads())" in str(refused.value)
+    ds = rdflib.Dataset()
+    ds.parse(str(document))
+    rg = g.rdf()
+    rg.addN((s, p, o, rg) for s, p, o, _ in ds.quads())
+    assert sorted(g.triples()) == [("http://example.org/a", "http://example.org/p", "http://example.org/b"),
+                                   ("http://example.org/c", "http://example.org/p", "http://example.org/d")]
+    g.close()
+
+
+@QUAD_PARSERS
+def test_limit_load_rdf_refuses_every_trix_document(tmp_path):
+    """rdflib 7.6.0 gives every graph of a TriX document a name, a blank
+    node when the document gives none, so a TriX document that only has a
+    default graph cannot be told from one with a named graph."""
+    document = tmp_path / "data.trix"
+    document.write_text('<TriX xmlns="http://www.w3.org/2004/03/trix/trix-1/"><graph><triple>'
+                        '<uri>http://example.org/a</uri><uri>http://example.org/p</uri><uri>http://example.org/b</uri>'
+                        '</triple></graph></TriX>', encoding="utf-8")
+    g = open_graph()
+    with pytest.raises(ValueError, match="named graph"):
+        g.load_rdf(str(document))
+    assert g.triples() == []
+    g.close()
+
+
+@QUAD_PARSERS
+def test_load_rdf_takes_a_quad_format_that_only_uses_the_default_graph(tmp_path):
+    quads = tmp_path / "plain.nq"
+    quads.write_text('<http://example.org/a> <http://example.org/p> <http://example.org/b> .\n'
+                     '<http://example.org/c> <http://example.org/p> "d"@EN .\n', encoding="utf-8")
+    jsonld = tmp_path / "plain.jsonld"
+    jsonld.write_text('{"@id": "http://example.org/e", "http://example.org/p": {"@id": "http://example.org/f"}}',
+                      encoding="utf-8")
+    g = open_graph()
+    g.load_rdf(str(quads)).load_rdf(str(jsonld))
+    assert sorted(g.triples()) == [
+        ("http://example.org/a", "http://example.org/p", "http://example.org/b"),
+        ("http://example.org/c", "http://example.org/p", '"d"@en'),
+        ("http://example.org/e", "http://example.org/p", "http://example.org/f")]
     g.close()
 
 
@@ -662,6 +814,84 @@ def test_a_planning_failure_falls_back_to_rdflibs_order(caplog):
         with caplog.at_level(logging.WARNING, logger="cog.rdf_store"):
             assert rows(g.rdf(), query) == rows(reference, query)
     assert any("join planning failed" in record.message for record in caplog.records)
+    g.close()
+
+
+# A join is a join of solution sets, so its result does not depend on the
+# order the patterns are evaluated in (SPARQL 1.1, section 18.5), and a path
+# with a variable at both ends ranges over the nodes of the graph only
+# (section 18.4: ZeroLengthPath). rdflib 7.6.0 evaluates a path whose end is
+# already bound differently from one evaluated on its own and joined
+# afterwards, so moving a path changes the answer. Expected rows below are
+# worked out by hand from the data.
+PATH_GROUPS = [
+    # p* reaches a and b from a; the cycle back to a must not repeat it
+    ("zero-or-more over a cycle",
+     [("s", "q", "a"), ("a", "p", "b"), ("b", "p", "a"), ("a", "r", "t1"), ("b", "r", "t2")],
+     "SELECT ?x ?y WHERE { ?s <q> ?x . ?x <p>* ?y . ?y <r> ?z }",
+     [("a", "a"), ("a", "b")]),
+    ("zero-or-more over a cycle, counted",
+     [("s", "q", "a"), ("a", "p", "b"), ("b", "p", "a"), ("a", "r", "t1"), ("b", "r", "t2")],
+     "SELECT (COUNT(*) AS ?n) WHERE { ?s <q> ?x . ?x <p>* ?y . ?y <r> ?z }",
+     [("2",)]),
+    # nothing has a q edge into the empty literal
+    ("one-or-more into the empty literal",
+     [("a", "label", '""'), ("x", "q", "y"), ("x", "r", "w")],
+     "SELECT ?s ?o ?x WHERE { ?s <label> ?o . ?x <q>+ ?o . ?x <r> ?z }",
+     []),
+    # the predicate p0 is not a subject or object anywhere, so it is not a node
+    ("zero-or-more from a term that is not a node",
+     [("a", "p0", "b"), ("b", "r", "t")],
+     "SELECT ?s ?pred ?c WHERE { ?s ?pred ?d . ?pred <p0>* ?c . ?d <r> ?b }",
+     []),
+]
+
+
+@MODES
+@pytest.mark.parametrize("data,query,expected", [case[1:] for case in PATH_GROUPS], ids=[case[0] for case in PATH_GROUPS])
+def test_a_group_with_a_property_path_gives_the_same_rows_in_any_order(memory_view, data, query, expected):
+    g = open_graph(memory_view=memory_view)
+    g.put_batch(data)
+    assert sorted(tuple(map(str, row)) for row in g.rdf().query(query)) == expected
+    g.close()
+
+
+@pytest.mark.parametrize("path", ["ex:knows+", "ex:knows*", "ex:knows?", "!ex:worksAt", "^ex:knows+",
+                                  "ex:knows/ex:knows*", "(ex:knows|ex:worksAt)+"])
+def test_a_group_with_a_transitive_or_negated_path_is_not_reordered(path):
+    g, reference = company_graph(people=60, companies=6)
+    query = "SELECT ?p ?q WHERE { ?p ex:worksAt ex:c3 . ?p %s ?q . ?q ex:city ex:city3 }" % path
+    with mock.patch.object(CogStore, "_join_order", autospec=True, side_effect=CogStore._join_order) as plan:
+        assert rows(g.rdf(), query) == rows(reference, query)
+        assert plan.call_count == 0
+        # and a group without one is still planned
+        rows(g.rdf(), "SELECT ?s WHERE { ?s ex:knows ex:p0 . ?s ex:worksAt ex:c3 }")
+        assert plan.call_count == 1
+    g.close()
+
+
+# An inverse, sequence or alternative path over plain predicates matches the
+# same pairs whichever end is bound, so its group is ordered like any other.
+# On company_graph() rdflib's own order evaluates the first query's path
+# once for each of the 300 x 15 pairs of the two class patterns.
+FIXED_LENGTH_PATHS = [
+    ("SELECT ?p ?c WHERE { ?p a ex:Person . ?c a ex:Company . ?p ex:knows/ex:worksAt ?c }", 2000),
+    ("SELECT ?p ?c WHERE { ?p a ex:Person . ?c a ex:Company . ?c ^ex:worksAt ?p }", 700),
+    ("SELECT ?s ?x WHERE { ?s ex:knows ex:p0 . ?s ex:worksAt ex:c3 . ?s ex:worksAt|ex:city ?x }", 100),
+]
+
+
+@MODES
+@pytest.mark.parametrize("query,budget", FIXED_LENGTH_PATHS, ids=["sequence", "inverse", "alternative"])
+def test_a_group_with_a_fixed_length_path_is_planned(memory_view, query, budget):
+    g, reference = company_graph(memory_view)
+    view = g.rdf()
+    expected = rows(reference, query)
+    calls = count_lookups(view)
+    with mock.patch.object(CogStore, "_join_order", autospec=True, side_effect=CogStore._join_order) as plan:
+        assert rows(view, query) == expected
+    assert plan.call_count == 1
+    assert sum(calls.values()) <= budget, calls
     g.close()
 
 

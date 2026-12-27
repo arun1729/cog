@@ -1565,8 +1565,14 @@ class Graph(EmbeddingMixin, TraversalMixin):
         separated by ';'; they run in order. Changes are visible to Torque
         immediately.
 
-        A request is not atomic. If an operation fails, the operations before
-        it — and whatever the failing one had already written — stay applied.
+        A request is not atomic. If it fails part-way, the changes written up
+        to then stay, and the rest are not made. New triples are written
+        before old ones are removed, so a DELETE/INSERT that fails or is
+        interrupted has not removed a triple whose replacement it has not
+        yet written: it can leave both the old and the new triples in place.
+        (cog.rdf_store describes the one thing that falls outside this: a
+        request whose pending changes fill the write buffer twice over,
+        100,000 of them, without reaching a point between two solutions.)
 
         :param update: SPARQL Update request string.
         :param init_bindings: Optional dict of variable name -> value, as for
@@ -1591,6 +1597,23 @@ class Graph(EmbeddingMixin, TraversalMixin):
         Load an RDF document (Turtle, N-Triples, RDF/XML, JSON-LD, ...) into
         the graph using rdflib's parsers, in batch mode.
 
+        The document is parsed completely before anything is written, so a
+        document that does not parse loads nothing.
+
+        A CogDB graph is a single RDF graph. A document that puts statements
+        in named graphs (N-Quads, TriG, TriX and JSON-LD can) is refused with
+        ValueError, and nothing is loaded: the named graphs could not be kept
+        apart, and loading only the rest would drop them silently. An
+        N-Quads, TriG or JSON-LD document that only uses the default graph
+        loads as usual. A TriX document is always refused, because rdflib
+        gives every TriX graph a name, a blank node when the document gives
+        none. To load every graph of a document into this one:
+
+            ds = rdflib.Dataset()
+            ds.parse("data.nq")
+            rg = g.rdf()
+            rg.addN((s, p, o, rg) for s, p, o, _ in ds.quads())
+
         :param source: File path, URL, or file-like object.
         :param format: Optional rdflib format name ("turtle", "nt", "xml",
                        "json-ld", ...). Guessed from the file extension when
@@ -1605,6 +1628,21 @@ class Graph(EmbeddingMixin, TraversalMixin):
         import rdflib
         parsed = rdflib.Graph()
         parsed.parse(source=source, format=format)
+        # rdflib files a statement that names a graph under that name in the
+        # parse graph's store, not in `parsed` itself, so iterating `parsed`
+        # would leave those statements out without any sign of it.
+        named = [(context.identifier.n3(), len(context)) for context in parsed.store.contexts()
+                 if context.identifier != parsed.identifier and len(context)]
+        if named:
+            raise ValueError(
+                "load_rdf: {} statement(s) of this document are in named graphs ({}). "
+                "A CogDB graph is a single RDF graph and cannot keep them apart, so "
+                "nothing was loaded. To load every graph of the document into this "
+                "one: ds = rdflib.Dataset(); ds.parse(source); rg = g.rdf(); "
+                "rg.addN((s, p, o, rg) for s, p, o, _ in ds.quads())".format(
+                    sum(n for _, n in named),
+                    ", ".join(sorted(name for name, _ in named)[:5])
+                    + (", ..." if len(named) > 5 else "")))
         rdf_graph.store.addN((s, p, o, None) for s, p, o in parsed)
         return self
 

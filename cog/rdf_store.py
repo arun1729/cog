@@ -31,11 +31,22 @@ Updates are buffered. rdflib's update evaluator writes one triple at a time,
 and a single CogDB delete rewrites the whole adjacency record of both
 endpoints, so removing d edges that share a vertex one by one costs O(d^2)
 writes. While a SPARQL Update runs (see update()), single-triple writes are
-collected and applied as one delete_batch() and one put_batch(); they are
+collected and applied as one put_batch() and one delete_batch(); they are
 flushed before the store is next read and when the update ends, so the
 evaluator always reads its own writes and Torque sees the result as soon as
 the update returns. Outside an update, add() and remove() write through
 immediately.
+
+Additions are applied before removals. A DELETE/INSERT moves values, and
+written in this order a request that fails or is interrupted part-way has
+not removed a triple whose replacement it has not yet written. A request too
+large for the buffer is applied in several batches, split between two
+solutions so that the same holds for each batch (see _buffer for the two
+cases in which a batch can end inside a solution).
+
+A write that fails is raised to the caller, wherever the flush was
+triggered, including inside an operation marked SILENT; the buffered writes
+it had not applied yet are dropped, not retried (see _flush).
 
 Queries are planned. rdflib evaluates a basic graph pattern as nested loops,
 in an order it picks from the query text alone: patterns with the fewest
@@ -45,6 +56,17 @@ a cross product. The store knows the exact fan-out of any pattern anchored on
 a constant, so it supplies the order instead (see _join_order), through
 rdflib's custom-evaluation hook. The hook is process-wide, and passes on every
 pattern that is not being evaluated against a CogStore.
+
+A group that contains a transitive, optional or negated property path (p*,
+p+, p?, !p, alone or inside another path) is left in rdflib's order. The
+result of a join does not depend on the order of its patterns, but rdflib's
+evaluator for these paths does not hold to that: a path whose end is already
+bound yields solutions that the same path, evaluated on its own and joined
+afterwards, does not (the start vertex once more for each cycle back to it;
+a term that is not a vertex of the graph; an end bound to the empty literal
+treated as unbound). Moving such a path would change the answer. Inverse,
+sequence and alternative paths over plain predicates (^p, p/q, p|q) match
+the same pairs whichever end is bound, and their groups are planned.
 
 Parsed queries are cached. Parsing and translating a query takes rdflib about
 twenty times longer than evaluating a point lookup, so query() keeps the
@@ -71,6 +93,7 @@ import threading
 from collections import OrderedDict
 
 from rdflib import BNode, URIRef, Variable
+from rdflib.paths import AlternativePath, InvPath, Path, SequencePath
 from rdflib.store import Store, VALID_STORE
 
 from cog.database import hash_predicate
@@ -82,7 +105,8 @@ logger = logging.getLogger(__name__)
 # document never holds more than this many encoded triples at once.
 ADD_BATCH_SIZE = 1000
 
-# Buffered writes held during a SPARQL Update before they are flushed early.
+# Buffered writes held during a SPARQL Update before they are flushed early
+# (see CogStore._buffer for exactly when).
 PENDING_WRITES_LIMIT = 50000
 
 # Translated queries kept per store, keyed by query text.
@@ -93,8 +117,8 @@ QUERY_CACHE_SIZE = 256
 _CHECK = 1            # both ends known: an existence test
 _BOUND_FANOUT = 5     # one end bound by an earlier pattern, its value not yet known
 _SCAN = 10 ** 6       # neither end known: every edge of the predicate
-_ANY_PREDICATE = 20   # variable predicate or property path, one end known
-_ANYTHING = 10 ** 9   # variable predicate or property path, no end known
+_ANY_PREDICATE = 20   # variable predicate, one end known
+_ANYTHING = 10 ** 9   # variable predicate, no end known
 
 _PLANNER = "cogdb.join_order"
 
@@ -106,6 +130,18 @@ _PLANNER = "cogdb.join_order"
 _PARSE_LOCK = threading.Lock()
 
 
+def _moving_changes_rows(predicate):
+    """True if rdflib gives different rows for a pattern with this predicate
+    depending on whether its ends are bound when it is evaluated: a path
+    that is, or contains, a transitive, optional or negated one. Any kind of
+    path this does not know is treated the same way."""
+    if isinstance(predicate, InvPath):
+        return _moving_changes_rows(predicate.arg)
+    if isinstance(predicate, (SequencePath, AlternativePath)):
+        return any(_moving_changes_rows(step) for step in predicate.args)
+    return isinstance(predicate, Path)
+
+
 def _plan_bgp(ctx, part):
     """rdflib custom-evaluation hook: evaluate a basic graph pattern over a
     CogStore in the store's join order. Declines everything else."""
@@ -113,6 +149,10 @@ def _plan_bgp(ctx, part):
         raise NotImplementedError()
     store = getattr(ctx.graph, "store", None)
     if not isinstance(store, CogStore) or len(part.triples) < 2:
+        raise NotImplementedError()
+    if any(_moving_changes_rows(predicate) for _, predicate, _ in part.triples):
+        # Reordering this group would change the answer (see the module
+        # docstring). rdflib's order stands.
         raise NotImplementedError()
     # A group inside OPTIONAL or EXISTS is evaluated once per outer row.
     # Plan it once per query for each combination of known positions, not
@@ -122,10 +162,15 @@ def _plan_bgp(ctx, part):
     if plan is not None and plan[0] is part and plan[1] == known:
         ordered = plan[2]
     else:
+        # Planning reads the store, and a read applies the buffered writes.
+        # Apply them here, outside the try: a write that fails must fail the
+        # request, and must not be taken for a planning failure.
+        store._reader()
         try:
             ordered = store._join_order(ctx, part.triples)
         except Exception:
-            # Any order is correct, so a planning failure must not fail the query.
+            # Any order of plain patterns is correct, so a planning failure
+            # must not fail the query.
             logger.warning("join planning failed; using rdflib's order", exc_info=True)
             raise NotImplementedError()
         store._plans[id(part)] = (part, known, ordered)
@@ -161,6 +206,9 @@ class CogStore(Store):
         self._owns_graph = False
         self._buffering = 0  # depth of update() calls in progress
         self._pending = {}   # encoded (s, p, o) -> True to add, False to remove
+        self._added_run = 0        # additions buffered in a row, up to the latest write
+        self._has_removal = False  # a removal has been buffered since the last flush
+        self._write_error = None   # first error of a flush during the running update()
         self._queries = OrderedDict()  # (text, base, namespaces) -> translated query
         self._queries_lock = threading.Lock()
         self._views = {}     # graph identifier -> rdflib.Graph over this store
@@ -225,22 +273,69 @@ class CogStore(Store):
         return self._graph()
 
     def _buffer(self, triple, add):
+        # A full buffer is flushed early, but only between two solutions.
+        # rdflib writes a DELETE/INSERT one solution at a time, its removals
+        # and then its additions, so a removal that follows an addition
+        # begins a new solution: a flush there never puts a removal in an
+        # earlier batch than what replaces it. A buffer of additions alone
+        # can be flushed anywhere.
+        #
+        # A buffer that holds removals and does not come to such a point is
+        # flushed once it is twice the limit, to stay bounded: before a
+        # removal that follows a removal (a request that only deletes), or
+        # inside a run of additions as long as the limit. It is not flushed
+        # before an addition that follows a removal, which would separate
+        # the two. These forced flushes are the only ones that can fall
+        # inside a solution: between the removals of a DELETE template of
+        # several triples, when removals have filled the buffer with no
+        # addition among them; and among the additions of one solution, or
+        # of one INSERT DATA, that adds more triples than the limit.
+        size = len(self._pending)
+        if size >= PENDING_WRITES_LIMIT:
+            if not self._has_removal or (self._added_run and not add):
+                self._flush()
+            elif size >= 2 * PENDING_WRITES_LIMIT and (
+                    not add or self._added_run >= PENDING_WRITES_LIMIT):
+                self._flush()
         # Writes to different triples commute, and for one triple only the
         # last write matters, so a dict keyed by triple holds exactly the
         # net effect of the writes made so far.
         self._pending[triple] = add
-        if len(self._pending) >= PENDING_WRITES_LIMIT:
-            self._flush()
+        self._added_run = self._added_run + 1 if add else 0
+        self._has_removal = self._has_removal or not add
 
     def _flush(self):
+        """Apply the buffered writes: every addition, then every removal.
+
+        The two sets are disjoint (one entry per triple), so the order does
+        not change the result. It decides what an interruption leaves
+        behind: with additions first, no triple has been removed while a
+        triple buffered with it is still unwritten.
+
+        The buffer is emptied before anything is applied. If a write fails,
+        the error goes to the caller and the writes not yet applied are
+        dropped: additions that failed take the removals with them, so the
+        old triples stay. They are not kept for a later attempt, because a
+        write that cannot be stored would then fail every read that follows.
+        """
         pending, self._pending = self._pending, {}
+        self._added_run, self._has_removal = 0, False
         g = self._graph()
-        removes = [t for t, add in pending.items() if not add]
         adds = [t for t, add in pending.items() if add]
-        if removes:
-            g.delete_batch(removes)
-        if adds:
-            g.put_batch(adds)
+        removes = [t for t, add in pending.items() if not add]
+        try:
+            if adds:
+                g.put_batch(adds)
+            if removes:
+                g.delete_batch(removes)
+        except BaseException as error:
+            # rdflib discards whatever is raised inside an operation marked
+            # SILENT, and tries its next parser when a LOAD fails. Keep the
+            # first write error of the request so that update() can raise
+            # it, whatever became of it on the way up.
+            if self._buffering and self._write_error is None:
+                self._write_error = error
+            raise
 
     # === CogDB access helpers ===
 
@@ -395,7 +490,7 @@ class CogStore(Store):
             vs, vp, vo = ctx[s], ctx[p], ctx[o]  # a value, or None if not known yet
             s_known = vs is not None or s in bound
             o_known = vo is not None or o in bound
-            if type(vp) is not URIRef:  # variable predicate or property path
+            if type(vp) is not URIRef:  # variable predicate (groups with a path are not planned)
                 if s_known and o_known:
                     return _CHECK * 2
                 return _ANY_PREDICATE if s_known or o_known else _ANYTHING
@@ -537,13 +632,23 @@ class CogStore(Store):
         processor = rdflib.plugin.get("sparql", UpdateProcessor)(self._view(queryGraph))
         self._buffering += 1
         try:
-            return processor.update(update, initBindings, initNs, **kwargs)
+            result = processor.update(update, initBindings, initNs, **kwargs)
         finally:
             self._buffering -= 1
-            if not self._buffering and self._pending:
-                # Also on failure: a request is not atomic, and the writes
-                # evaluated before the error are applied either way.
-                self._flush()
+            write_error = None
+            if not self._buffering:
+                write_error, self._write_error = self._write_error, None
+                if self._pending:
+                    # Also on failure: a request is not atomic, and the
+                    # writes evaluated before the error are applied either
+                    # way. (After a failed flush there is nothing left
+                    # here: see _flush.)
+                    self._flush()
+        if write_error is not None:
+            # The request ran to its end although a write had failed on the
+            # way: something between here and the flush discarded the error.
+            raise write_error
+        return result
 
     # === Namespace persistence (in-memory, per session) ===
 

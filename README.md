@@ -538,7 +538,7 @@ g.sparql_update("DELETE WHERE { <alice> <follows> ?anyone }")
 g.v("alice").out("follows").all()                        # Torque sees the result immediately
 ```
 
-One request can hold several operations separated by `;`. A request is not atomic: if an operation fails, the ones before it stay applied.
+One request can hold several operations separated by `;`. A request is not atomic: if it fails part-way, the changes written up to then stay and the rest are not made. New triples are written before old ones are removed, so a `DELETE/INSERT` that fails or is interrupted has not removed a triple whose replacement it has not yet written; it can leave both the old and the new triples in place.
 
 #### Vertex ids that are not IRIs
 
@@ -559,11 +559,15 @@ g.load_rdf("people.ttl")                                 # format guessed from e
 g.v("http://example.org/alice").out().all()              # visible to Torque too
 ```
 
-Language tags and datatypes are preserved — `"chat"@fr` and `"chat"` stay distinct terms, and typed literals compare numerically:
+`load_rdf()` refuses a document that puts statements in named graphs (N-Quads, TriG and JSON-LD can; a TriX document always does) and loads nothing from it; its error message shows how to load every graph of such a document into this one. `g.rdf().parse()` only takes Turtle, N-Triples and RDF/XML; use `load_rdf()` for N3, JSON-LD, N-Quads, TriG and HexTuples.
+
+Language tags and datatypes are kept — `"chat"@fr` and `"chat"` stay distinct terms, and typed literals compare numerically:
 
 ```python
 g.sparql('SELECT ?p WHERE { ?p <http://example.org/age> ?a FILTER(?a > 30) }')
 ```
+
+Language tags are case-insensitive: a literal written through SPARQL, `load_rdf()` or `rdf()` is stored and returned with its tag in lower case, so `"chat"@FR` and `"chat"@fr` are the same term. `LANG(?x)` therefore returns a lower-case tag: compare it with `langMatches(LANG(?x), "en-GB")` or with a lower-case string. A value written with `put()` is stored as given, so `'"chat"@FR'` put that way is an IRI to SPARQL, not that literal.
 
 #### Full rdflib access
 
@@ -587,7 +591,7 @@ After `g.use("other")`, call `g.rdf()` again; a view taken before the switch rai
 
 #### Limits
 
-- A CogDB graph is exposed as a single RDF graph. Queries and updates that address named graphs (`GRAPH`, `FROM NAMED`, `WITH`, `CLEAR ALL`, `CREATE GRAPH`, ...) are refused.
+- A CogDB graph is exposed as a single RDF graph. Queries and updates that address named graphs (`GRAPH`, `FROM NAMED`, `WITH`, `CLEAR ALL`, `CREATE GRAPH`, ...) are refused, and so is a document with named graphs given to `load_rdf()`.
 - Not available in cloud mode.
 - Query evaluation is rdflib's. Known deviations from the standard in rdflib 7.6.0, on any store, include: `p*` returns the start vertex twice when a cycle leads back to it (use `SELECT DISTINCT`); a join with an aggregate subquery is only correct when the subquery is written first; and `!(^p)` is rejected.
 

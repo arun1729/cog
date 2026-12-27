@@ -387,6 +387,9 @@ def test_pinned_term_identity(stores):
     assert values(view, "SELECT ?p WHERE { ?p rdfs:label 'cat' }", "p") == alice
     assert values(view, "SELECT ?p WHERE { ?p rdfs:label 'cat'@en }", "p") == alice
     assert values(view, "SELECT ?p WHERE { ?p rdfs:label 'cat'@fr }", "p") == []
+    # language tags are case-insensitive (RDF 1.1 Concepts, section 3.3)
+    assert values(view, "SELECT ?p WHERE { ?p rdfs:label 'cat'@EN }", "p") == alice
+    assert values(view, "SELECT ?p WHERE { ?p rdfs:label 'chat'@Fr }", "p") == alice
     assert values(view, "SELECT ?p WHERE { ?p ex:age 20 }", "p") == alice
     assert values(view, "SELECT ?p WHERE { ?p ex:age '20' }", "p") == []
     labels = sorted((str(l), l.language or "") for l, in view.query(

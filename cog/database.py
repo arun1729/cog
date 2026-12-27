@@ -370,9 +370,22 @@ class Cog:
             self.current_table.indexer.put(new_record.key, position, self.current_table.store)
             self.cache[cache_key] = CacheData(position, {data.value})
         else:
-            # Key exists but not in cache - load full record for deduplication
-            record = self.current_table.indexer.get(data.key, self.current_table.store)
-            existing_values = set(record.value)  # set() works on both list and set
+            if head_record.value_type in ('l', 'u'):
+                # Key exists but not in cache - load full record for deduplication
+                record = self.current_table.indexer.get(data.key, self.current_table.store)
+                existing_values = set(record.value)  # set() works on both list and set
+            else:
+                # A single-value record (written by put_new_edge). Its value
+                # is one string, not a collection of them, and a list record
+                # must not be linked onto it: releases up to 4.0.3 cannot
+                # read such a chain, and fail to load the whole table.
+                # Start a chain that holds the value. The index then points
+                # at the chain, and the old record is left behind like any
+                # other replaced record.
+                first = Record(data.key, head_record.value, value_type='l')
+                head_pos = self.current_table.store.save(first)
+                self.current_table.indexer.put(first.key, head_pos, self.current_table.store)
+                existing_values = {head_record.value}
             if data.value not in existing_values:
                 new_record = Record(data.key, data.value, value_type='l')
                 new_record.set_value_link(head_pos)
@@ -538,6 +551,11 @@ class Cog:
         self.use_table(self.config.GRAPH_NODE_SET_TABLE_NAME).put(Record(vertex2, ""))
         self.use_table(predicate_hashed).put(Record(out_nodes(vertex1), vertex2))
         self.use_table(predicate_hashed).put(Record(in_nodes(vertex2), vertex1))
+        # Both records were replaced without going through put_set, so what
+        # its dedupe cache holds for them (their values, and the position of
+        # the chain they replaced) is out of date.
+        self.cache.pop((predicate_hashed, out_nodes(vertex1)), None)
+        self.cache.pop((predicate_hashed, in_nodes(vertex2)), None)
 
     def update_edge(self, vertex1, predicate, vertex2):
         """

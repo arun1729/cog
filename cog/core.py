@@ -137,7 +137,11 @@ class Record:
                 # dangling value link (e.g. store truncated by a crash) —
                 # return what is intact rather than crash.
                 break
-            if rec.value_type == 'l':
+            # Go by the collection being filled, not by this record's own
+            # type: releases up to 4.0.3 could link a list record onto a
+            # single-value record, and that record's value belongs to the
+            # list like the others.
+            if isinstance(val_list, list):
                 val_list.append(rec.value)
             else:
                 val_list.add(rec.value)
@@ -693,7 +697,14 @@ class Store:
                 if self._dirty:
                     self.store_file.flush()
                     self._dirty = False
-                    self._refresh_mmap()
+                    # The mapping is not rebuilt here. It maps the file, so
+                    # it stays valid for every position inside it, links
+                    # rewritten in place included, and it is replaced just
+                    # below when the position asked for lies past its end.
+                    # Rebuilding it for every read that follows a buffered
+                    # write costs an open, an mmap and a munmap each time,
+                    # and on macOS a full disk sync as well (CPython's mmap
+                    # constructor calls fcntl(F_FULLFSYNC) there).
 
         # mmap fast path — decode directly from the mapped region, no
         # intermediate raw-bytes copy or seek/read syscalls.

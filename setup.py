@@ -2,7 +2,7 @@ from setuptools import setup
 
 setup(
     name='cogdb',
-    version='4.0.3',
+    version='4.1.0',
     description='Persistent Embedded Graph Database',
     url='https://github.com/arun1729/cog',
     project_urls={
