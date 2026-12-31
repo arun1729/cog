@@ -379,7 +379,7 @@ class PluginRegistrationTest(unittest.TestCase):
             self.skipTest("cogdb store entry point not registered (package not pip-installed)")
         shutil.rmtree("/tmp/cog_home/plugin_test", ignore_errors=True)
         rg = rdflib.Graph(store="cogdb")
-        rg.open("plugin_test")
+        rg.open("plugin_test", create=True)
         try:
             rg.add((URIRef("a"), URIRef("p"), URIRef("b")))
             rows = list(rg.query("SELECT ?o WHERE { <a> <p> ?o }"))

@@ -190,7 +190,8 @@ class TestPutSetOptimization(unittest.TestCase):
         
         # Add values - second call should use cache
         cog.put_set(Record("key1", "val1"))
-        cache_key = ("t1", "key1")
+        # namespace, table, key: tables of the same name exist in every graph
+        cache_key = ("test", "t1", "key1")
         self.assertIn(cache_key, cog.cache)
         
         # Add same value again - should hit cache and skip write

@@ -332,6 +332,10 @@ g.sync()  # Flush when done
 | `> 1` | Async flush every N writes | Bulk inserts |
 | `0` | Manual only (`sync()`) | Maximum speed |
 
+Whatever the setting, and inside `put_batch()`, a record is handed to the operating system before the index points at it, so a process that is killed does not leave the index pointing at data it had not written yet. `flush_interval` decides when the other buffered writes are handed over.
+
+Handing data to the operating system protects it from the program stopping, not from a power failure. For that, call `g.sync()`: it returns once every file written since the last sync is on disk (`fsync`; on macOS the drive is also told to write down its cache, which takes a few milliseconds). `g.close()` does the same. A sync is not a transaction: after a power failure, writes made since the last sync may be partly on disk, including changes to records that were there before.
+
 ### Serving a Graph Over Network
 
 Serve a graph over HTTP and query it from another process or machine:
@@ -343,7 +347,8 @@ from cog.torque import Graph
 g = Graph("social")
 g.put("alice", "follows", "bob")
 g.put("bob", "follows", "charlie")
-g.serve(port=8080)
+g.serve(port=8080)                    # this machine only (127.0.0.1)
+# g.serve(port=8080, host="0.0.0.0")  # other machines, or from outside a container
 ```
 
 Query from another Python process:
@@ -364,6 +369,16 @@ Stop the server:
 ```python
 g.stop()
 ```
+
+The server answers queries and refuses writes unless it was started with `serve(writable=True)`. A query is one chain of traversal calls with literal arguments, at most 100,000 characters long and 250 calls deep:
+
+- The calls are `v`, `out`, `inc`, `both`, `has`, `hasr`, `tag`, `back`, `filter`, `unique`, `limit`, `skip`, `is_`, `bfs`, `dfs`, `sim`, `k_nearest`, `all`, `count` and `scan`.
+- A `filter` function may only compare its argument, or an item or slice of it, with constants: `lambda x: x > "m" and x[0] != "z"`. It cannot call anything, so `x.startswith("d")` and `int(x) > 5` are refused.
+- `bfs` and `dfs` with `unique=False` need a `max_depth`.
+- `sim` and `k_nearest` compare with the embeddings that are stored. They do not fetch an embedding for the query text, as they do in the serving program itself after `vectorize()`.
+- A query on a predicate nothing is stored under returns nothing and creates nothing.
+
+A query has no time or memory limit, and a long traversal holds up the other clients of that graph, so serve to clients you trust.
 
 
 #### json example
@@ -589,10 +604,25 @@ conforms, report, text = pyshacl.validate(copy, shacl_graph=shapes)
 
 After `g.use("other")`, call `g.rdf()` again; a view taken before the switch raises instead of following it. Serializing to Turtle, N-Triples or RDF/XML needs every vertex id to be a valid IRI.
 
+A program written for rdflib can also open a CogDB graph as an rdflib store, by name or by the path of the graph's directory:
+
+```python
+import rdflib
+rg = rdflib.Graph(store="cogdb")
+rg.open("/data/kb/people", create=True)   # the graph "people" in the CogDB home /data/kb
+rg.add((rdflib.URIRef("alice"), rdflib.URIRef("knows"), rdflib.URIRef("bob")))
+rg.close()
+```
+
+As with other rdflib stores, `open()` does not create a graph unless `create=True` is passed: for a graph that is not there it returns `rdflib.store.NO_STORE` and writes nothing. A name without a path (`rg.open("people", create=True)`) is the graph `Graph("people")` opens, in CogDB's default home.
+
 #### Limits
 
 - A CogDB graph is exposed as a single RDF graph. Queries and updates that address named graphs (`GRAPH`, `FROM NAMED`, `WITH`, `CLEAR ALL`, `CREATE GRAPH`, ...) are refused, and so is a document with named graphs given to `load_rdf()`.
 - Not available in cloud mode.
+- SPARQL text can reach beyond the graph: `SERVICE` in a query sends HTTP requests to the endpoint it names, and `LOAD` in an update reads the file or URL it names into the graph. Queries have no time limit. Do not pass SPARQL from an untrusted source to `sparql()` or `sparql_update()`.
+- Write a delete with several patterns as `DELETE { ... } WHERE { ... }`. The short form `DELETE WHERE { ... }` with more than one pattern is slow on large graphs and, when two of its solutions share a triple, can leave a triple behind (rdflib removes while it is still matching).
+- Ids written by `load_triples()` are stored the way that loader reads them (IRIs with their angle brackets, literals without their quotes), so a SPARQL query written against the original file does not match them. Load files you want to query with SPARQL through `load_rdf()`.
 - Query evaluation is rdflib's. Known deviations from the standard in rdflib 7.6.0, on any store, include: `p*` returns the start vertex twice when a cycle leads back to it (use `SELECT DISTINCT`); a join with an aggregate subquery is only correct when the subquery is written first; and `!(^p)` is rejected.
 
 The stored-string convention (how IRIs, literals and blank nodes map onto CogDB vertex ids) is documented in `cog/rdf_terms.py`. `python test/benchmark_sparql.py` compares query times with rdflib's in-memory store.

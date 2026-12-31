@@ -458,7 +458,8 @@ def test_cloud_graphs_are_refused():
 
 def test_a_store_opened_by_name_closes_its_graph():
     shutil.rmtree("/tmp/cog_home/sparql_store_owned", ignore_errors=True)
-    store = CogStore("sparql_store_owned")
+    store = CogStore()
+    store.open("sparql_store_owned", create=True)
     try:
         view = rdflib.Graph(store=store)
         view.add((URIRef("a"), URIRef("p"), URIRef("b")))
@@ -472,6 +473,115 @@ def test_a_store_opened_by_name_closes_its_graph():
         shutil.rmtree("/tmp/cog_home/sparql_store_owned", ignore_errors=True)
 
 
+# ------------------------------------------------- open(): create and paths
+#
+# rdflib.Graph(store="cogdb").open(location, create=...) is how an rdflib
+# program reaches a store. create is False unless it is passed: a graph
+# that is not there is then not created. The location is a graph name, in
+# CogDB's default home, or the path of a graph's directory.
+
+def default_home_dir(name):
+    return CogConfig(COG_HOME="cog_home").cog_data_dir(name)
+
+
+def test_open_does_not_create_a_graph_unless_asked():
+    import os
+    from rdflib.store import NO_STORE, VALID_STORE
+    name = "sparql_store_create_flag"
+    shutil.rmtree(default_home_dir(name), ignore_errors=True)
+    try:
+        view = rdflib.Graph(store=CogStore())
+        assert view.open(name) == NO_STORE
+        assert view.open(name, create=False) == NO_STORE
+        assert not os.path.exists(default_home_dir(name))
+        with pytest.raises(RuntimeError, match="not attached"):
+            view.add((URIRef("a"), URIRef("p"), URIRef("b")))
+        assert CogStore(name).cog_graph is None           # the constructor opens with create=False
+        assert not os.path.exists(default_home_dir(name))
+
+        assert view.open(name, create=True) == VALID_STORE
+        view.add((URIRef("a"), URIRef("p"), URIRef("b")))
+        view.close()
+        assert os.path.isdir(default_home_dir(name))
+
+        again = rdflib.Graph(store=CogStore())
+        assert again.open(name) == VALID_STORE            # it exists now
+        assert list(again) == [(URIRef("a"), URIRef("p"), URIRef("b"))]
+        again.close()
+        store = CogStore(name)                             # and so does the constructor
+        assert list(rdflib.Graph(store=store)) == [(URIRef("a"), URIRef("p"), URIRef("b"))]
+        store.close()
+        assert rdflib.Graph(store=CogStore()).open(name, create=True) == VALID_STORE  # create on one that exists
+    finally:
+        shutil.rmtree(default_home_dir(name), ignore_errors=True)
+
+
+def test_open_on_a_graph_that_is_not_there_keeps_the_open_one():
+    from rdflib.store import NO_STORE
+    names = ["sparql_store_kept", "sparql_store_never_made"]
+    for name in names:
+        shutil.rmtree(default_home_dir(name), ignore_errors=True)
+    store = CogStore()
+    try:
+        store.open(names[0], create=True)
+        view = rdflib.Graph(store=store)
+        view.add((URIRef("a"), URIRef("p"), URIRef("b")))
+        kept = store.cog_graph
+        assert store.open(names[1]) == NO_STORE
+        assert store.cog_graph is kept
+        assert list(view) == [(URIRef("a"), URIRef("p"), URIRef("b"))]
+    finally:
+        store.close()
+        for name in names:
+            shutil.rmtree(default_home_dir(name), ignore_errors=True)
+
+
+@pytest.mark.parametrize("spelling", ["str", "trailing-slash", "pathlib", "relative"])
+def test_open_takes_the_path_of_a_graph_directory(spelling, monkeypatch):
+    """/…/kb/people is the graph "people" in the CogDB home /…/kb: the same
+    graph Graph("people", cog_home="kb", cog_path_prefix="/…") opens."""
+    import os
+    import pathlib
+    from rdflib.store import NO_STORE, VALID_STORE
+    directory = os.path.join(HOME, "kb", "people")
+    if spelling == "relative":
+        os.makedirs(HOME)
+        monkeypatch.chdir(HOME)
+    location = {"str": directory, "trailing-slash": directory + os.sep,
+                "pathlib": pathlib.Path(directory), "relative": os.path.join("kb", "people")}[spelling]
+    elsewhere = default_home_dir("people")
+    there_before = os.path.exists(elsewhere)
+
+    view = rdflib.Graph(store=CogStore())
+    assert view.open(location) == NO_STORE
+    assert not os.path.exists(os.path.join(HOME, "kb"))
+    assert view.open(location, create=True) == VALID_STORE
+    view.add((EX.alice, EX.knows, EX.bob))
+    view.update("INSERT DATA { <http://example.org/bob> <http://example.org/knows> <http://example.org/carol> }")
+    view.close()
+    assert any("-store-" in name for name in os.listdir(directory))
+    assert os.path.exists(elsewhere) == there_before     # nothing went to the default home
+
+    config = CogConfig(COG_HOME="kb", COG_PATH_PREFIX=HOME)
+    config.CUSTOM_COG_DB_PATH = None
+    g = Graph("people", config=config)
+    assert sorted(g.triples()) == [
+        ("http://example.org/alice", "http://example.org/knows", "http://example.org/bob"),
+        ("http://example.org/bob", "http://example.org/knows", "http://example.org/carol")]
+    g.put("http://example.org/carol", "http://example.org/knows", "http://example.org/dave")
+    g.close()
+
+    again = rdflib.Graph(store=CogStore())
+    assert again.open(location) == VALID_STORE
+    assert len(again) == 3
+    assert (EX.carol, EX.knows, EX.dave) in again
+    again.close()
+    # a directory that is not a graph of a CogDB home is not opened, and not made into one
+    os.makedirs(os.path.join(HOME, "plain", "folder"))
+    assert rdflib.Graph(store=CogStore()).open(os.path.join(HOME, "plain", "folder")) == NO_STORE
+    assert os.listdir(os.path.join(HOME, "plain")) == ["folder"]
+
+
 def test_a_store_given_a_graph_leaves_it_open():
     g = open_graph()
     view = g.rdf()
@@ -479,6 +589,46 @@ def test_a_store_given_a_graph_leaves_it_open():
     view.close()
     assert g.triples() == [("a", "p", "b")]  # still usable
     g.close()
+
+
+def test_a_view_of_a_graph_refuses_to_open_another_graph():
+    """The store behind g.rdf() belongs to g. Opened on another graph, it
+    would leave g.sparql() reading and writing a different graph than g's
+    Torque calls, without a word."""
+    import os
+    other = "/tmp/cog_home/sparql_view_must_not_open_this"
+    shutil.rmtree(other, ignore_errors=True)
+    g = open_graph()
+    g.put("alice", "follows", "bob")
+    view = g.rdf()
+    with pytest.raises(RuntimeError, match="view of the Graph"):
+        view.open("sparql_view_must_not_open_this")
+    assert not os.path.exists(other)
+    assert g.rdf() is view
+    assert len(g.sparql("SELECT * WHERE { ?s ?p ?o }")["results"]["bindings"]) == 1
+    g.sparql_update("INSERT DATA { <alice> <follows> <carol> }")
+    assert sorted(r["id"] for r in g.v("alice").out("follows").all()["result"]) == ["bob", "carol"]
+    view.close()  # closing the view leaves the graph, and its SPARQL, as they are
+    assert g.sparql("ASK { <alice> <follows> <carol> }")["boolean"] is True
+    g.close()
+
+
+def test_a_store_opened_by_name_closes_its_graph_before_opening_another():
+    names = ["sparql_store_first", "sparql_store_second"]
+    for name in names:
+        shutil.rmtree("/tmp/cog_home/" + name, ignore_errors=True)
+    store = CogStore()
+    store.open(names[0], create=True)
+    try:
+        first = store.cog_graph
+        with mock.patch.object(first, "close", wraps=first.close) as close:
+            store.open(names[1], create=True)
+        assert close.call_count == 1
+        assert store.cog_graph is not first and store.cog_graph.graph_name == names[1]
+        store.close()
+    finally:
+        for name in names:
+            shutil.rmtree("/tmp/cog_home/" + name, ignore_errors=True)
 
 
 def test_a_typeerror_in_the_store_is_not_an_empty_result():

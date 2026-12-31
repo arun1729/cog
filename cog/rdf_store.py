@@ -86,16 +86,18 @@ Usage:
     # or explicitly, as a plugin:
     import rdflib
     rg = rdflib.Graph(store="cogdb")
-    rg.open("my_graph")
+    rg.open("my_graph", create=True)
 """
 import logging
+import os
 import threading
 from collections import OrderedDict
 
 from rdflib import BNode, URIRef, Variable
 from rdflib.paths import AlternativePath, InvPath, Path, SequencePath
-from rdflib.store import Store, VALID_STORE
+from rdflib.store import Store, NO_STORE, VALID_STORE
 
+from cog.config import CogConfig
 from cog.database import hash_predicate
 from cog.rdf_terms import decode_term, encode_term
 
@@ -193,9 +195,10 @@ class CogStore(Store):
 
     def __init__(self, configuration=None, identifier=None):
         """
-        :param configuration: a cog.torque.Graph instance, or a graph name
-            string (the plugin path: rdflib.Graph(store="cogdb").open("name")),
-            or None to open() later.
+        :param configuration: a cog.torque.Graph instance; or the name or
+            the path of a graph that exists, which is opened as open() would
+            with create=False; or None to open() later (the plugin path:
+            rdflib.Graph(store="cogdb").open(location, create=True)).
         :param identifier: rdflib graph identifier (unused, kept for the
             plugin protocol).
         """
@@ -214,7 +217,7 @@ class CogStore(Store):
         self._views = {}     # graph identifier -> rdflib.Graph over this store
         self._plans = {}     # id(pattern group) -> its join order, for the running query only
         graph = None
-        if configuration is not None and not isinstance(configuration, str):
+        if configuration is not None and not isinstance(configuration, (str, os.PathLike)):
             graph, configuration = configuration, None
         super().__init__(configuration=configuration, identifier=identifier)
         if graph is not None:
@@ -233,10 +236,64 @@ class CogStore(Store):
         self._graph_name = graph.graph_name
         self._owns_graph = owned
 
+    @staticmethod
+    def _locate(configuration):
+        """Where an open() configuration points: (graph name, config, graph
+        directory, instance file of its CogDB home).
+
+        A name is the graph of that name in CogDB's default home, the one
+        Graph(name) opens; config is then None. A path is the directory of
+        a graph: its last part is the graph's name and the directory above
+        it is the CogDB home, so "/data/kb/people" is the graph that
+        Graph("people", cog_home="kb", cog_path_prefix="/data") opens.
+        """
+        if isinstance(configuration, os.PathLike):
+            path, is_path = os.fsdecode(configuration), True
+        else:
+            path = configuration
+            is_path = "/" in path or os.sep in path or bool(os.altsep and os.altsep in path)
+        if not is_path:
+            config = CogConfig(COG_HOME="cog_home")  # what Graph(name) uses
+            return path, None, config.cog_data_dir(path), config.cog_instance_sys_file()
+        home, name = os.path.split(os.path.abspath(os.path.expanduser(path)))
+        if not name:
+            raise ValueError(
+                "{!r} is not the path of a graph directory: it has to end in "
+                "the graph's name.".format(configuration))
+        config = CogConfig()
+        config.CUSTOM_COG_DB_PATH = home
+        return name, config, config.cog_data_dir(name), config.cog_instance_sys_file()
+
     def open(self, configuration, create=False):
-        if isinstance(configuration, str) and configuration:
+        """Open a graph by name or by the path of its directory (see
+        _locate), as rdflib.Graph(store="cogdb").open(...) does.
+
+        create is False unless it is passed, as everywhere in rdflib. A
+        graph that does not exist is then not created: NO_STORE is returned,
+        nothing is written, and a graph this store already has open stays
+        open. With create=True the graph is created if it is not there.
+        """
+        if isinstance(configuration, os.PathLike) or (isinstance(configuration, str) and configuration):
+            if self.cog_graph is not None and not self._owns_graph:
+                # Following the call would leave the Graph's sparql() and
+                # its Torque methods working on two different graphs.
+                raise RuntimeError(
+                    "this store is a view of the Graph it was created with "
+                    "(Graph.rdf()) and cannot be opened on another graph. "
+                    "Create a cog.torque.Graph for {!r} and use its rdf() "
+                    "view.".format(configuration))
+            name, config, graph_dir, instance_file = self._locate(configuration)
+            # Looked at before a Graph is made for it: making one creates
+            # its directory, and the home around it.
+            if not create and not (os.path.isdir(graph_dir) and os.path.isfile(instance_file)):
+                return NO_STORE
+            self.close()  # a graph this store opened earlier is closed first
             from cog.torque import Graph as CogGraph
-            self._attach(CogGraph(graph_name=configuration), owned=True)
+            if config is None:
+                graph = CogGraph(graph_name=name)
+            else:
+                graph = CogGraph(graph_name=name, config=config)
+            self._attach(graph, owned=True)
         return VALID_STORE
 
     def close(self, commit_pending_transaction=False):
@@ -252,7 +309,8 @@ class CogStore(Store):
         if g is None:
             raise RuntimeError(
                 "CogStore is not attached to a graph; pass a cog.torque.Graph "
-                "to CogStore(...) or call open(graph_name).")
+                "to CogStore(...), or call open(name_or_path) for a graph "
+                "that exists and open(name_or_path, create=True) for a new one.")
         if g.graph_name != self._graph_name:
             # Following the switch would silently read and write another
             # graph under this store's old identifier.

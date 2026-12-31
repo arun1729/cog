@@ -1,6 +1,8 @@
 from cog.database import Cog
+import cog.core as _core
 from cog.database import in_nodes, out_nodes, hash_predicate, parse_tripple
-from cog.memory_view import MemoryView
+from cog.memory_view import MemoryView, NO_EDGES
+import csv
 import json
 import logging
 from . import config as cfg
@@ -216,7 +218,7 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
     # === Network Methods ===
     
-    def serve(self, port=8080, host="0.0.0.0", blocking=False, writable=False, share=False):
+    def serve(self, port=8080, host="127.0.0.1", blocking=False, writable=False, share=False):
         """
         Start HTTP server for this graph instance.
         
@@ -225,7 +227,10 @@ class Graph(EmbeddingMixin, TraversalMixin):
         
         Args:
             port: HTTP port to listen on (default 8080)
-            host: Bind address (default "0.0.0.0" for all interfaces)
+            host: Bind address. The default, "127.0.0.1", accepts connections
+                from this machine only. Pass "0.0.0.0" to accept them on every
+                network interface (other machines, or from outside a container).
+                Graphs sharing a port have to be served with the same host.
             blocking: If True, blocks forever (for dedicated servers)
             writable: If True, allows write operations via API
             share: If True, connect to CogDB relay
@@ -240,6 +245,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
             # Serve multiple graphs on same port
             g1.serve(port=8080)
             g2.serve(port=8080)  # Both accessible at /{graph_name}/
+
+            # Reachable from other machines
+            g.serve(port=8080, host="0.0.0.0")
             
             # Allow remote writes
             g.serve(port=8080, writable=True)
@@ -342,11 +350,15 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
     def sync(self):
         """
-        Force flush all pending writes to disk (local) or cloud.
-        Blocks until all flushes are complete.
-        
-        Use this when flush_interval > 1 or when you need to ensure 
-        data durability at a specific point.
+        Write everything to disk (local) or send it to the cloud. Blocks
+        until that is done.
+
+        Locally, every file written since it was last synced is fsynced, so
+        the writes made before sync() returns survive a power failure.
+        close() does the same. Use this when you need data to be durable at
+        a specific point; a write on its own only hands its data to the
+        operating system. It is not a transaction: a power failure between
+        two syncs can leave later writes partly on disk.
         """
         if self._cloud:
             self._cloud_client.sync()
@@ -539,6 +551,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
         graph_name = self.graph_name if graph_name is None else graph_name
         self.cog.load_triples(graph_data_path, graph_name)
+        # The load leaves the Cog on the graph it loaded into. This handle
+        # stays on its own graph, whichever one that was.
+        self.cog.use_namespace(self.graph_name)
         self.all_predicates = self.cog.list_tables()
         self._mg.clear()
         # Rebuild _predicate_reverse_lookup_cache by parsing the triples file
@@ -581,10 +596,11 @@ class Graph(EmbeddingMixin, TraversalMixin):
             return None
         graph_name = self.graph_name if graph_name is None else graph_name
         self.cog.load_csv(csv_path, id_column_name, graph_name)
+        # As in load_triples: the handle stays on its own graph.
+        self.cog.use_namespace(self.graph_name)
         self.all_predicates = self.cog.list_tables()
         self._mg.clear()
         # Rebuild _predicate_reverse_lookup_cache from CSV column headers
-        import csv
         with open(csv_path) as csv_file:
             reader = csv.DictReader(csv_file)
             if reader.fieldnames:
@@ -592,6 +608,8 @@ class Graph(EmbeddingMixin, TraversalMixin):
                     self._predicate_reverse_lookup_cache[hash_predicate(col)] = col
 
     def close(self):
+        """Close the graph. Locally, everything written is on disk when
+        this returns (see sync)."""
         if self._cloud:
             self._cloud_client.sync()  # flush any pending mutations
             return
@@ -684,6 +702,7 @@ class Graph(EmbeddingMixin, TraversalMixin):
         if self._cloud:
             self._cloud_client.mutate_delete(vertex1, predicate, vertex2)
             return self
+        self.cog.use_namespace(self.graph_name)
         self.cog.delete_edge(vertex1, predicate, vertex2)
         pred_h = hash_predicate(predicate)
         mg = self._mg.get(pred_h)
@@ -757,13 +776,18 @@ class Graph(EmbeddingMixin, TraversalMixin):
         # Unregister from server if currently served
         self.stop()
         
-        # Close the graph
-        self.close()
+        # Close the graph. Its files are deleted next, so they are not
+        # written to disk first.
+        self.cog.close(sync=False)
         
         # Delete the entire graph directory using the same method Cog uses
         graph_path = self.config.cog_data_dir(self.graph_name)
         if os.path.exists(graph_path):
             shutil.rmtree(graph_path)
+            # The removal is written to disk like any other change that a
+            # close() ends: the directory the graph was an entry of.
+            _core._fsync_directory(self.config.cog_db_path())
+            _core._flush_device(self.config.cog_instance_sys_file())
 
     def truncate(self):
         """
@@ -789,8 +813,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
         # Save flush_interval before closing (access while cog is still open)
         flush_interval = self.cog.flush_interval
         
-        # Close current connections
-        self.cog.close()
+        # Close current connections. The files are deleted next, so they
+        # are not written to disk first.
+        self.cog.close(sync=False)
         
         try:
             # Delete all contents but keep the directory
@@ -812,6 +837,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
             self.cog = Cog(self.cache, flush_interval=flush_interval, config=self.config)
             self.cog.create_or_load_namespace(self.graph_name)
             self.all_predicates = self.cog.list_tables()
+            # The files are gone from the directory: the next sync() or
+            # close() writes that to disk too.
+            self.cog._unsynced_dirs.add(graph_path)
         
         return self
 
@@ -933,12 +961,18 @@ class Graph(EmbeddingMixin, TraversalMixin):
             return None
         mg = self._mg.get(pred_hash)
         if mg is None:
+            if not self.cog.has_table(pred_hash, self.graph_name):
+                # Nothing is stored under this predicate. It is not
+                # remembered: the table may be created by the next put.
+                return NO_EDGES
             table = self.cog.get_table(pred_hash, self.graph_name)
             mg = MemoryView(table)
             self._mg[pred_hash] = mg
         return mg
 
     def _disk_get_neighbors(self, pred_hash, node_id, direction='out'):
+        if not self.cog.has_table(pred_hash, self.graph_name):
+            return None  # nothing is stored under this predicate
         table = self.cog.get_table(pred_hash, self.graph_name)
         key_fn = out_nodes if direction == 'out' else in_nodes
         record = table.indexer.get(key_fn(node_id), table.store)

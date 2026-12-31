@@ -221,3 +221,147 @@ def test_removing_half_of_a_hub_rewrites_it_once(memory_view):
     g = open_graph("halfhub", memory_view)
     assert_matches(g, set(edges[1::2]))
     g.close()
+
+
+# ---------------------------------------------------------------- a rewrite that is cut short
+#
+# Removing one edge from a vertex with many edges rewrites that vertex's
+# record. If the write fails part-way (a full disk, a killed process), every
+# edge the request did not name has to be there afterwards. The record used
+# to be unlinked first and its values put back one by one, so a failure in
+# between lost whatever had not been put back yet.
+
+HUB = 60
+CUT_AT = [1, 2, 30, HUB - 2]
+
+
+def hub_graph(home, memory_view, index_capacity):
+    g = open_graph(home, memory_view, index_capacity)
+    g.put_batch([("s%d" % i, "type", "Person") for i in range(HUB)]
+                + [("s%d" % i, "status", "active") for i in range(HUB)]
+                + [("x%d" % i, "type", "Robot") for i in range(5)])
+    return g
+
+
+def fail_at_write(monkeypatch, n):
+    """The n-th record written from now on fails, as on a full disk."""
+    import cog.core
+    save = cog.core.Store.save
+    written = []
+
+    def failing(self, record):
+        written.append(record.key)
+        if len(written) == n:
+            raise OSError(28, "No space left on device")
+        return save(self, record)
+
+    monkeypatch.setattr(cog.core.Store, "save", failing)
+    return lambda: monkeypatch.setattr(cog.core.Store, "save", save)
+
+
+REMOVALS = {
+    "delete": lambda g: g.delete("s5", "type", "Person"),
+    "delete_batch": lambda g: g.delete_batch([("s5", "type", "Person")]),
+}
+
+
+@MODES
+@CAPACITIES
+@pytest.mark.parametrize("cut_at", CUT_AT)
+@pytest.mark.parametrize("api", sorted(REMOVALS))
+def test_a_delete_cut_short_keeps_every_other_edge(memory_view, index_capacity, api, cut_at, monkeypatch):
+    home = "cut-%s-%d-%s-%s" % (api, cut_at, memory_view, index_capacity)
+    g = hub_graph(home, memory_view, index_capacity)
+    others = sorted("s%d" % i for i in range(HUB) if i != 5)
+    restore = fail_at_write(monkeypatch, cut_at)
+    with pytest.raises(OSError):
+        REMOVALS[api](g)
+    restore()
+    assert [s for s in others if s not in in_ids(g, "Person", "type")] == []
+    g.close()
+    for view in (True, False):
+        g = open_graph(home, view, index_capacity)
+        assert [s for s in others if s not in in_ids(g, "Person", "type")] == []
+        assert all(out_ids(g, s, "type") == ["Person"] for s in others)
+        assert len(in_ids(g, "Robot", "type")) == 5 and len(in_ids(g, "active", "status")) == HUB
+        g.close()
+    # the same request, run again without the failure, finishes the job
+    g = open_graph(home, memory_view, index_capacity)
+    REMOVALS[api](g)
+    g.close()
+    g = open_graph(home, not memory_view, index_capacity)
+    assert in_ids(g, "Person", "type") == others
+    assert out_ids(g, "s5", "type") == []
+    g.close()
+
+
+@MODES
+@CAPACITIES
+@pytest.mark.parametrize("cut_at", CUT_AT + [HUB + 3])
+def test_an_update_cut_short_keeps_every_other_edge(memory_view, index_capacity, cut_at, monkeypatch):
+    """put(update=True) moves s5 from "active" to "inactive". Whatever the
+    failure cuts off, the other subjects keep their status, and s5 has one."""
+    home = "cut-update-%d-%s-%s" % (cut_at, memory_view, index_capacity)
+    g = hub_graph(home, memory_view, index_capacity)
+    others = sorted("s%d" % i for i in range(HUB) if i != 5)
+    restore = fail_at_write(monkeypatch, cut_at)
+    with pytest.raises(OSError):
+        g.put("s5", "status", "inactive", update=True)
+    restore()
+    g.close()
+    for view in (True, False):
+        g = open_graph(home, view, index_capacity)
+        assert [s for s in others if s not in in_ids(g, "active", "status")] == []
+        assert all(out_ids(g, s, "status") == ["active"] for s in others)
+        assert out_ids(g, "s5", "status") in (["active"], ["inactive"])
+        assert len(in_ids(g, "Person", "type")) == HUB
+        g.close()
+    g = open_graph(home, memory_view, index_capacity)
+    g.put("s5", "status", "inactive", update=True)
+    g.close()
+    g = open_graph(home, not memory_view, index_capacity)
+    assert in_ids(g, "active", "status") == others
+    assert in_ids(g, "inactive", "status") == ["s5"] and out_ids(g, "s5", "status") == ["inactive"]
+    g.close()
+
+
+@MODES
+def test_deleting_an_edge_that_is_not_there_writes_nothing(memory_view):
+    g = hub_graph("absent", memory_view, None)
+    g.put("alice", "manager", "bob", update=True, create_new_edge=True)
+    g.sync()
+    before = dir_bytes(graph_dir("absent"))
+    g.delete("s5", "type", "Robot")           # s5 is a Person
+    g.delete("nobody", "type", "Person")
+    g.delete("alice", "manager", "carol")     # alice's manager is bob
+    g.delete("s5", "no-such-predicate", "Person")
+    g.delete_batch([("s5", "type", "Robot"), ("alice", "manager", "carol"), ("s5", "nor-this-one", "x")])
+    g.sync()
+    assert dir_bytes(graph_dir("absent")) == before
+    assert len(in_ids(g, "Person", "type")) == HUB
+    assert out_ids(g, "alice", "manager") == ["bob"] and in_ids(g, "bob", "manager") == ["alice"]
+    g.close()
+
+
+@MODES
+def test_a_value_stored_twice_is_stored_once_after_a_rewrite(memory_view):
+    """Nothing in this package writes a value into one record twice, but a
+    record that holds one twice (older data) must not keep it twice when the
+    record is rewritten for another reason."""
+    from cog.core import Record
+    from cog.database import hash_predicate, out_nodes
+    g = open_graph("twice", memory_view)
+    g.put_batch([("a", "knows", "b"), ("a", "knows", "c"), ("a", "knows", "d")])
+    g.cog.use_namespace("g").use_table(hash_predicate("knows")).put_list(Record(out_nodes("a"), "b"))
+    g.close()
+    g = open_graph("twice", memory_view)
+    table = g.cog.get_table(hash_predicate("knows"), "g")
+    assert sorted(table.indexer.get(out_nodes("a"), table.store).value) == ["b", "b", "c", "d"]
+    g.delete("a", "knows", "c")
+    assert sorted(table.indexer.get(out_nodes("a"), table.store).value) == ["b", "d"]
+    assert out_ids(g, "a", "knows") == ["b", "d"]
+    g.close()
+    g = open_graph("twice", not memory_view)
+    assert out_ids(g, "a", "knows") == ["b", "d"]
+    assert sorted(t for t in g.triples()) == [("a", "knows", "b"), ("a", "knows", "d")]
+    g.close()

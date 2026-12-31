@@ -38,6 +38,26 @@ def _targets(value):
     return dict.fromkeys(value, _PRESENT)
 
 
+class NoEdges:
+    """What a lookup gets for a predicate that has no table: the reading
+    side of a MemoryView with nothing in it. Asking for the edges of a
+    predicate nothing is stored under must not create its table."""
+
+    fully_loaded = True
+
+    def get_out(self, node_id):
+        return None
+
+    def get_in(self, node_id):
+        return None
+
+    def out_edges(self):
+        return []
+
+
+NO_EDGES = NoEdges()
+
+
 class MemoryView:
 
     def __init__(self, table, page_size=None, shared_out=None, shared_in=None):
