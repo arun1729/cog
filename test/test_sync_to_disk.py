@@ -223,23 +223,40 @@ def test_files_about_to_be_deleted_are_not_synced(discard, synced):
     close(), like anything else done to a graph that stays open."""
     g = open_graph()
     g.put_batch(BASE)
-    files = {os.stat(os.path.join(GRAPH_DIR, name)).st_ino for name in os.listdir(GRAPH_DIR)}
     directory, home = os.stat(GRAPH_DIR).st_ino, os.stat(os.path.dirname(GRAPH_DIR)).st_ino
     synced.clear()
     if discard == "truncate":
         g.truncate()
+        # Nothing was synced while the old files were there. (Not checked by
+        # their inode numbers after this point: a file system may give the
+        # number of a deleted file to the next file created.)
         assert synced.inodes == [] and synced.device_flushes == 0
-        assert g.triples() == []                    # truncate() leaves a usable, empty graph
-        synced.clear()
+        assert os.listdir(GRAPH_DIR) == []
         g.close()
-        assert not files & set(synced.inodes)
         if os.name != "nt":
-            assert directory in synced.inodes and synced.device_flushes == 1
+            assert synced.inodes == [directory] and synced.device_flushes == 1
     else:
         g.drop()
-        assert not files & set(synced.inodes)
         if os.name != "nt":
             assert synced.inodes == [home] and synced.device_flushes == 1
+        else:
+            assert synced.inodes == []
+
+
+def test_a_graph_emptied_and_written_again_syncs_its_directory_once(synced):
+    g = open_graph()
+    g.put_batch(BASE)
+    g.truncate()
+    g.put("alice", "knows", "bob")
+    directory = os.stat(GRAPH_DIR).st_ino
+    synced.clear()
+    g.close()
+    assert len(synced.names()) == len(os.listdir(GRAPH_DIR))
+    if os.name != "nt":
+        assert synced.inodes.count(directory) == 1 and synced.device_flushes == 1
+    g = open_graph()
+    assert g.triples() == [("alice", "knows", "bob")]
+    g.close()
 
 
 @pytest.mark.skipif(os.name == "nt", reason="open files cannot be removed on Windows")

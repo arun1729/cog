@@ -273,24 +273,19 @@ class Cog:
         self._sync_to_disk()
 
     def _sync_to_disk(self):
-        synced = False
+        directories = set()
         for namespace, space in self.namespaces.items():
             if not space:
                 continue
-            synced_here = False
             for table in list(space.values()):
                 if table and table.sync(flush_device=False):
-                    synced_here = True
-            if synced_here:
-                # the table may be new: its files are entries of this directory
-                _core._fsync_directory(self.config.cog_data_dir(namespace))
-                synced = True
-        if self._unsynced_dirs:
-            for path in sorted(self._unsynced_dirs):
+                    # the table may be new: its files are entries of this directory
+                    directories.add(self.config.cog_data_dir(namespace))
+        directories.update(self._unsynced_dirs)
+        if directories:
+            for path in sorted(directories):  # each of them once
                 _core._fsync_directory(path)
             self._unsynced_dirs.clear()
-            synced = True
-        if synced:
             # once for all of them: see cog.core._flush_device
             _core._flush_device(self.config.cog_instance_sys_file())
 
