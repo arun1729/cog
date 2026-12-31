@@ -107,6 +107,25 @@ class TestCloudWriteMethods(unittest.TestCase):
         self.assertIs(result, g)
 
     @patch("urllib.request.urlopen")
+    def test_load_csv_sends_rows(self, mock_urlopen):
+        import tempfile
+        mock_urlopen.return_value = _mock_response({"ok": True, "count": 4})
+        with tempfile.NamedTemporaryFile("w", suffix=".csv", delete=False) as f:
+            f.write("id,name,team\na1,alice,red\nb1,bob,blue\n")
+        try:
+            g = Graph("my-graph", api_key="cog_key123")
+            g.load_csv(f.name, "id")
+        finally:
+            os.remove(f.name)
+
+        sent = []
+        for call in mock_urlopen.call_args_list:
+            sent.extend(json.loads(call[0][0].data.decode("utf-8")).get("mutations", []))
+        self.assertEqual(
+            sorted((m["s"], m["p"], m["o"]) for m in sent),
+            [("a1", "name", "alice"), ("a1", "team", "red"), ("b1", "name", "bob"), ("b1", "team", "blue")])
+
+    @patch("urllib.request.urlopen")
     def test_put_batch_sends_batch(self, mock_urlopen):
         mock_urlopen.return_value = _mock_response({"ok": True, "count": 2})
 

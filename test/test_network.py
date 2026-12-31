@@ -620,14 +620,79 @@ class TestRemoteGraphFormatArg(unittest.TestCase):
     def test_query_with_boolean_param(self):
         """RemoteGraph handles boolean parameters in queries."""
         # Use unique=False to trigger boolean formatting
-        result = self.remote.v("alice").out("knows").dfs(unique=False).all()
+        result = self.remote.v("alice").out("knows").dfs(unique=False, max_depth=3).all()
         self.assertIn('result', result)
+
+    def test_search_revisiting_vertices_needs_max_depth(self):
+        """Over HTTP, dfs/bfs with unique=False and no max_depth is refused:
+        on a graph with a cycle it would never return."""
+        with self.assertRaises(RuntimeError) as raised:
+            self.remote.v("alice").dfs(unique=False).all()
+        self.assertIn("max_depth", str(raised.exception))
+        with self.assertRaises(RuntimeError) as raised:
+            self.remote.v("alice").bfs(unique=False).all()
+        self.assertIn("max_depth", str(raised.exception))
+        # the graph itself still runs it
+        self.assertIn('result', self.g.v("alice").out("knows").dfs(unique=False).all())
     
     def test_query_with_list_param(self):
         """RemoteGraph handles list parameters in queries."""
         # Use is_() with list of nodes to filter
         result = self.remote.v().is_("alice", "bob").all()
         self.assertIn('result', result)
+
+
+class TestServeBindAddress(unittest.TestCase):
+    """serve() listens on this machine only unless a host is given."""
+
+    HOME = DIR_NAME + "5"
+    PORT = 18095
+
+    def setUp(self):
+        shutil.rmtree("/tmp/" + self.HOME, ignore_errors=True)
+        os.makedirs("/tmp/" + self.HOME, exist_ok=True)
+        self.g1 = Graph(graph_name="bind_one", cog_home=self.HOME)
+        self.g2 = Graph(graph_name="bind_two", cog_home=self.HOME)
+        self.g1.put("alice", "knows", "bob")
+        self.g2.put("carol", "knows", "dave")
+
+    def tearDown(self):
+        for g in (self.g1, self.g2):
+            g.stop()
+            g.close()
+        shutil.rmtree("/tmp/" + self.HOME, ignore_errors=True)
+
+    def _address(self):
+        from cog.server import _server_registry
+        return _server_registry[self.PORT].server.server_address[0]
+
+    def test_default_is_this_machine_only(self):
+        self.g1.serve(port=self.PORT)
+        time.sleep(0.1)
+        self.assertEqual(self._address(), "127.0.0.1")
+        # the pages the server shows give the address it can be reached at
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.PORT}/bind_one/") as response:
+            self.assertIn(f"127.0.0.1:{self.PORT}", response.read().decode("utf-8"))
+        remote = Graph.connect(f"http://127.0.0.1:{self.PORT}/bind_one")
+        self.assertEqual(remote.v("alice").out("knows").all(), {'result': [{'id': 'bob'}]})
+        # a second graph joins the same server with the same default
+        self.g2.serve(port=self.PORT)
+        remote = Graph.connect(f"http://127.0.0.1:{self.PORT}/bind_two")
+        self.assertEqual(remote.v("carol").out("knows").all(), {'result': [{'id': 'dave'}]})
+
+    def test_all_interfaces_has_to_be_asked_for(self):
+        self.g1.serve(port=self.PORT, host="0.0.0.0")
+        time.sleep(0.1)
+        self.assertEqual(self._address(), "0.0.0.0")
+        # A graph served without a host must not end up on a server that
+        # listens on every interface because another graph asked for that.
+        with self.assertRaises(RuntimeError) as raised:
+            self.g2.serve(port=self.PORT)
+        self.assertIn("0.0.0.0", str(raised.exception))
+        self.assertIsNone(self.g2._server_port)
+        self.g2.serve(port=self.PORT, host="0.0.0.0")
+        remote = Graph.connect(f"http://127.0.0.1:{self.PORT}/bind_two")
+        self.assertEqual(remote.v("carol").out("knows").all(), {'result': [{'id': 'dave'}]})
 
 
 if __name__ == '__main__':

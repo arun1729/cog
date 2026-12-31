@@ -1,6 +1,8 @@
 from cog.database import Cog
+import cog.core as _core
 from cog.database import in_nodes, out_nodes, hash_predicate, parse_tripple
-from cog.memory_view import MemoryView
+from cog.memory_view import MemoryView, NO_EDGES
+import csv
 import json
 import logging
 from . import config as cfg
@@ -216,7 +218,7 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
     # === Network Methods ===
     
-    def serve(self, port=8080, host="0.0.0.0", blocking=False, writable=False, share=False):
+    def serve(self, port=8080, host="127.0.0.1", blocking=False, writable=False, share=False):
         """
         Start HTTP server for this graph instance.
         
@@ -225,7 +227,10 @@ class Graph(EmbeddingMixin, TraversalMixin):
         
         Args:
             port: HTTP port to listen on (default 8080)
-            host: Bind address (default "0.0.0.0" for all interfaces)
+            host: Bind address. The default, "127.0.0.1", accepts connections
+                from this machine only. Pass "0.0.0.0" to accept them on every
+                network interface (other machines, or from outside a container).
+                Graphs sharing a port have to be served with the same host.
             blocking: If True, blocks forever (for dedicated servers)
             writable: If True, allows write operations via API
             share: If True, connect to CogDB relay
@@ -240,6 +245,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
             # Serve multiple graphs on same port
             g1.serve(port=8080)
             g2.serve(port=8080)  # Both accessible at /{graph_name}/
+
+            # Reachable from other machines
+            g.serve(port=8080, host="0.0.0.0")
             
             # Allow remote writes
             g.serve(port=8080, writable=True)
@@ -342,11 +350,15 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
     def sync(self):
         """
-        Force flush all pending writes to disk (local) or cloud.
-        Blocks until all flushes are complete.
-        
-        Use this when flush_interval > 1 or when you need to ensure 
-        data durability at a specific point.
+        Write everything to disk (local) or send it to the cloud. Blocks
+        until that is done.
+
+        Locally, every file written since it was last synced is fsynced, so
+        the writes made before sync() returns survive a power failure.
+        close() does the same. Use this when you need data to be durable at
+        a specific point; a write on its own only hands its data to the
+        operating system. It is not a transaction: a power failure between
+        two syncs can leave later writes partly on disk.
         """
         if self._cloud:
             self._cloud_client.sync()
@@ -418,6 +430,7 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
         # Local mode: switch namespace
         self.graph_name = graph_name
+        self._rdf_graph = None  # rdf() views are per graph; build a new one on demand
         self.cog.create_or_load_namespace(graph_name)
         self.cog.use_namespace(graph_name)
         self.all_predicates = self.cog.list_tables()
@@ -538,6 +551,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
 
         graph_name = self.graph_name if graph_name is None else graph_name
         self.cog.load_triples(graph_data_path, graph_name)
+        # The load leaves the Cog on the graph it loaded into. This handle
+        # stays on its own graph, whichever one that was.
+        self.cog.use_namespace(self.graph_name)
         self.all_predicates = self.cog.list_tables()
         self._mg.clear()
         # Rebuild _predicate_reverse_lookup_cache by parsing the triples file
@@ -580,10 +596,11 @@ class Graph(EmbeddingMixin, TraversalMixin):
             return None
         graph_name = self.graph_name if graph_name is None else graph_name
         self.cog.load_csv(csv_path, id_column_name, graph_name)
+        # As in load_triples: the handle stays on its own graph.
+        self.cog.use_namespace(self.graph_name)
         self.all_predicates = self.cog.list_tables()
         self._mg.clear()
         # Rebuild _predicate_reverse_lookup_cache from CSV column headers
-        import csv
         with open(csv_path) as csv_file:
             reader = csv.DictReader(csv_file)
             if reader.fieldnames:
@@ -591,6 +608,8 @@ class Graph(EmbeddingMixin, TraversalMixin):
                     self._predicate_reverse_lookup_cache[hash_predicate(col)] = col
 
     def close(self):
+        """Close the graph. Locally, everything written is on disk when
+        this returns (see sync)."""
         if self._cloud:
             self._cloud_client.sync()  # flush any pending mutations
             return
@@ -605,6 +624,12 @@ class Graph(EmbeddingMixin, TraversalMixin):
         pred_h = hash_predicate(predicate)
         self._predicate_reverse_lookup_cache[pred_h] = predicate
         self.cog.use_namespace(self.graph_name)
+        if update and not create_new_edge:
+            mg = self._mg.get(pred_h)
+            if mg is not None:
+                # Load vertex1's current targets while disk still has them:
+                # replace_out() needs them to unlink vertex1 from each.
+                mg.get_out(str(vertex1))
         if update:
             if create_new_edge:
                 self.cog.put_new_edge(vertex1, predicate, vertex2)
@@ -677,11 +702,49 @@ class Graph(EmbeddingMixin, TraversalMixin):
         if self._cloud:
             self._cloud_client.mutate_delete(vertex1, predicate, vertex2)
             return self
+        self.cog.use_namespace(self.graph_name)
         self.cog.delete_edge(vertex1, predicate, vertex2)
         pred_h = hash_predicate(predicate)
         mg = self._mg.get(pred_h)
         if mg is not None:
             mg.remove_edge(str(vertex1), str(vertex2))
+        return self
+
+    def delete_batch(self, triples):
+        """
+        Remove multiple triples efficiently.
+
+        Equivalent to calling delete() for each triple, but each affected
+        adjacency record is rewritten once instead of once per triple, so
+        removing many edges that share a vertex stays linear.
+
+        :param triples: Iterable of (vertex1, predicate, vertex2) tuples
+        :return: self for method chaining
+
+        Example:
+            g.delete_batch([
+                ("alice", "follows", "bob"),
+                ("alice", "follows", "charlie")
+            ])
+        """
+        if self._cloud:
+            for v1, pred, v2 in triples:
+                self._cloud_client.mutate_delete(v1, pred, v2)
+            return self
+        by_predicate = {}
+        for v1, pred, v2 in triples:
+            by_predicate.setdefault(pred, []).append((v1, v2))
+        self.cog.use_namespace(self.graph_name)
+        self.cog.begin_batch()
+        try:
+            for pred, edges in by_predicate.items():
+                self.cog.delete_edges(pred, edges)
+                mg = self._mg.get(hash_predicate(pred))
+                if mg is not None:
+                    for v1, v2 in edges:
+                        mg.remove_edge(str(v1), str(v2))
+        finally:
+            self.cog.end_batch()
         return self
 
     def drop(self, *args):
@@ -713,13 +776,18 @@ class Graph(EmbeddingMixin, TraversalMixin):
         # Unregister from server if currently served
         self.stop()
         
-        # Close the graph
-        self.close()
+        # Close the graph. Its files are deleted next, so they are not
+        # written to disk first.
+        self.cog.close(sync=False)
         
         # Delete the entire graph directory using the same method Cog uses
         graph_path = self.config.cog_data_dir(self.graph_name)
         if os.path.exists(graph_path):
             shutil.rmtree(graph_path)
+            # The removal is written to disk like any other change that a
+            # close() ends: the directory the graph was an entry of.
+            _core._fsync_directory(self.config.cog_db_path())
+            _core._flush_device(self.config.cog_instance_sys_file())
 
     def truncate(self):
         """
@@ -745,8 +813,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
         # Save flush_interval before closing (access while cog is still open)
         flush_interval = self.cog.flush_interval
         
-        # Close current connections
-        self.cog.close()
+        # Close current connections. The files are deleted next, so they
+        # are not written to disk first.
+        self.cog.close(sync=False)
         
         try:
             # Delete all contents but keep the directory
@@ -768,6 +837,9 @@ class Graph(EmbeddingMixin, TraversalMixin):
             self.cog = Cog(self.cache, flush_interval=flush_interval, config=self.config)
             self.cog.create_or_load_namespace(self.graph_name)
             self.all_predicates = self.cog.list_tables()
+            # The files are gone from the directory: the next sync() or
+            # close() writes that to disk too.
+            self.cog._unsynced_dirs.add(graph_path)
         
         return self
 
@@ -889,17 +961,29 @@ class Graph(EmbeddingMixin, TraversalMixin):
             return None
         mg = self._mg.get(pred_hash)
         if mg is None:
+            if not self.cog.has_table(pred_hash, self.graph_name):
+                # Nothing is stored under this predicate. It is not
+                # remembered: the table may be created by the next put.
+                return NO_EDGES
             table = self.cog.get_table(pred_hash, self.graph_name)
             mg = MemoryView(table)
             self._mg[pred_hash] = mg
         return mg
 
     def _disk_get_neighbors(self, pred_hash, node_id, direction='out'):
+        if not self.cog.has_table(pred_hash, self.graph_name):
+            return None  # nothing is stored under this predicate
         table = self.cog.get_table(pred_hash, self.graph_name)
         key_fn = out_nodes if direction == 'out' else in_nodes
         record = table.indexer.get(key_fn(node_id), table.store)
         if record is not None:
-            return record.value
+            value = record.value
+            if isinstance(value, str):
+                # Single-value record (written by put_new_edge): callers
+                # iterate the result, and iterating a bare string would
+                # yield its characters as neighbors.
+                return (value,)
+            return value
         return None
 
     def __adjacent_vertices(self, vertex, predicates, direction='out'):
@@ -1410,6 +1494,191 @@ class Graph(EmbeddingMixin, TraversalMixin):
             return export_triples(self, filepath, fmt=fmt, strict=strict, triples_iter=cloud_triples)
         from cog.export import export_triples
         return export_triples(self, filepath, fmt=fmt, strict=strict)
+
+    # === RDF / SPARQL ===
+
+    def rdf(self):
+        """
+        Return an rdflib.Graph view over this graph.
+
+        The returned graph reads and writes the same storage as Torque —
+        triples added through rdflib (e.g. rdf().parse(...)) are visible to
+        Torque traversals and vice versa. Term conversion rules are
+        documented in cog.rdf_terms.
+
+        The view belongs to the graph this handle is using when rdf() is
+        called. After use() switches the handle to another graph, call rdf()
+        again: a view obtained before the switch raises rather than quietly
+        reading and writing the new graph.
+
+        :return: An rdflib.Graph backed by this CogDB graph.
+
+        Example:
+            rg = g.rdf()
+            rg.parse("data.ttl")                       # load Turtle
+            rg.serialize("out.ttl", format="turtle")   # export Turtle
+            for row in rg.query("SELECT ?s WHERE { ?s ?p ?o }"):
+                print(row.s)
+        """
+        if self._cloud:
+            raise NotImplementedError(
+                "RDF/SPARQL is not available in cloud mode yet. "
+                "Open the graph locally to use sparql()/rdf().")
+        if getattr(self, "_rdf_graph", None) is None:
+            try:
+                import rdflib
+            except ImportError:
+                # rdflib ships with cogdb; this only triggers on stripped
+                # installs (e.g. pip install --no-deps).
+                raise ImportError(
+                    "rdflib is required for RDF/SPARQL support. "
+                    "Install it with: pip install rdflib")
+            from cog.rdf_store import CogStore
+            self._rdf_graph = rdflib.Graph(
+                store=CogStore(self),
+                identifier=rdflib.URIRef("cogdb:{}".format(self.graph_name)))
+        return self._rdf_graph
+
+    @staticmethod
+    def _sparql_bindings(init_bindings):
+        if not init_bindings:
+            return {}
+        from cog.rdf_terms import to_term
+        return {name: to_term(value) for name, value in init_bindings.items()}
+
+    def sparql(self, query, init_bindings=None, init_ns=None):
+        """
+        Run a SPARQL 1.1 query against this graph.
+
+        Torque-written vertices are addressable as IRIs: g.put("alice",
+        "follows", "bob") matches the pattern { <alice> <follows> ?x }.
+
+        A vertex id that is not a well-formed IRI — "The Matrix", "New York"
+        — cannot be written inline, because <The Matrix> is not valid SPARQL.
+        Pass it as an initial binding instead:
+
+            g.sparql("SELECT ?o WHERE { ?film ?p ?o }",
+                     init_bindings={"film": "The Matrix"})
+
+        :param query: SPARQL query string (SELECT, ASK, CONSTRUCT, DESCRIBE).
+                      Use sparql_update() for INSERT/DELETE requests.
+        :param init_bindings: Optional dict of variable name -> value. A
+                      value is an rdflib term, or a plain string naming a
+                      vertex the way Torque does ("alice"). Literals can be
+                      given in N-Triples form ('"chat"@fr') or as
+                      rdflib.Literal.
+        :param init_ns: Optional dict of prefix -> namespace for the query.
+        :return: SELECT/ASK: dict in W3C SPARQL 1.1 JSON Results format
+                 (https://www.w3.org/TR/sparql11-results-json/).
+                 CONSTRUCT/DESCRIBE: list of (s, p, o) tuples in N3 syntax.
+
+        Example:
+            g.put("alice", "follows", "bob")
+            g.sparql("SELECT ?x WHERE { <alice> <follows> ?x }")
+            # {'head': {'vars': ['x']},
+            #  'results': {'bindings': [{'x': {'type': 'uri', 'value': 'bob'}}]}}
+        """
+        result = self.rdf().query(
+            query, initBindings=self._sparql_bindings(init_bindings),
+            initNs=init_ns or {})
+        if result.type in ("SELECT", "ASK"):
+            data = result.serialize(format="json")
+            if isinstance(data, bytes):
+                data = data.decode("utf-8")
+            return json.loads(data)
+        from cog.rdf_terms import term_to_n3
+        return [(term_to_n3(s), term_to_n3(p), term_to_n3(o))
+                for s, p, o in result]
+
+    def sparql_update(self, update, init_bindings=None, init_ns=None):
+        """
+        Run a SPARQL 1.1 Update request against this graph.
+
+        Supports INSERT DATA, DELETE DATA, DELETE WHERE, DELETE/INSERT ...
+        WHERE and CLEAR DEFAULT. One request may hold several operations
+        separated by ';'; they run in order. Changes are visible to Torque
+        immediately.
+
+        A request is not atomic. If it fails part-way, the changes written up
+        to then stay, and the rest are not made. New triples are written
+        before old ones are removed, so a DELETE/INSERT that fails or is
+        interrupted has not removed a triple whose replacement it has not
+        yet written: it can leave both the old and the new triples in place.
+        (cog.rdf_store describes the one thing that falls outside this: a
+        request whose pending changes fill the write buffer twice over,
+        100,000 of them, without reaching a point between two solutions.)
+
+        :param update: SPARQL Update request string.
+        :param init_bindings: Optional dict of variable name -> value, as for
+                      sparql().
+        :param init_ns: Optional dict of prefix -> namespace for the request.
+        :return: self for method chaining.
+
+        Example:
+            g.sparql_update('INSERT DATA { <alice> <follows> <bob> }')
+            g.sparql_update(
+                'DELETE { ?p <status> ?old } INSERT { ?p <status> <active> } '
+                'WHERE { ?p <status> ?old }')
+            g.v("alice").out("follows").all()   # {'result': [{'id': 'bob'}]}
+        """
+        self.rdf().update(
+            update, initBindings=self._sparql_bindings(init_bindings),
+            initNs=init_ns or {})
+        return self
+
+    def load_rdf(self, source, format=None):
+        """
+        Load an RDF document (Turtle, N-Triples, RDF/XML, JSON-LD, ...) into
+        the graph using rdflib's parsers, in batch mode.
+
+        The document is parsed completely before anything is written, so a
+        document that does not parse loads nothing.
+
+        A CogDB graph is a single RDF graph. A document that puts statements
+        in named graphs (N-Quads, TriG, TriX and JSON-LD can) is refused with
+        ValueError, and nothing is loaded: the named graphs could not be kept
+        apart, and loading only the rest would drop them silently. An
+        N-Quads, TriG or JSON-LD document that only uses the default graph
+        loads as usual. A TriX document is always refused, because rdflib
+        gives every TriX graph a name, a blank node when the document gives
+        none. To load every graph of a document into this one:
+
+            ds = rdflib.Dataset()
+            ds.parse("data.nq")
+            rg = g.rdf()
+            rg.addN((s, p, o, rg) for s, p, o, _ in ds.quads())
+
+        :param source: File path, URL, or file-like object.
+        :param format: Optional rdflib format name ("turtle", "nt", "xml",
+                       "json-ld", ...). Guessed from the file extension when
+                       omitted.
+        :return: self for method chaining.
+
+        Example:
+            g.load_rdf("people.ttl")
+            g.v("http://example.org/alice").out().all()
+        """
+        rdf_graph = self.rdf()  # raises with install hint if rdflib missing
+        import rdflib
+        parsed = rdflib.Graph()
+        parsed.parse(source=source, format=format)
+        # rdflib files a statement that names a graph under that name in the
+        # parse graph's store, not in `parsed` itself, so iterating `parsed`
+        # would leave those statements out without any sign of it.
+        named = [(context.identifier.n3(), len(context)) for context in parsed.store.contexts()
+                 if context.identifier != parsed.identifier and len(context)]
+        if named:
+            raise ValueError(
+                "load_rdf: {} statement(s) of this document are in named graphs ({}). "
+                "A CogDB graph is a single RDF graph and cannot keep them apart, so "
+                "nothing was loaded. To load every graph of the document into this "
+                "one: ds = rdflib.Dataset(); ds.parse(source); rg = g.rdf(); "
+                "rg.addN((s, p, o, rg) for s, p, o, _ in ds.quads())".format(
+                    sum(n for _, n in named),
+                    ", ".join(sorted(name for name, _ in named)[:5])
+                    + (", ..." if len(named) > 5 else "")))
+        rdf_graph.store.addN((s, p, o, None) for s, p, o in parsed)
+        return self
 
     def view(self, view_name, persist=True):
         """

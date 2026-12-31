@@ -5,6 +5,7 @@ Created on Nov 25, 2017
 '''
 
 from cog.core import Record
+import cog.core as _core
 import logging
 import os
 import os.path
@@ -91,6 +92,9 @@ class Cog:
         self.current_table = None
         self.shared_cache = shared_cache
         self.cache = OrderedDict()
+        # Directories that have gained an entry (a new home, a new graph)
+        # and have not been written to disk since: see _sync_to_disk.
+        self._unsynced_dirs = set()
         '''creates Cog instance files.'''
         if os.path.exists(self.config.cog_instance_sys_file()):
             f = open(self.config.cog_instance_sys_file(), "rb")
@@ -123,11 +127,19 @@ class Cog:
         m_file["host_name"] = socket.gethostname()
         m_file["host_ip"] = socket.gethostname()
 
-        f = open(self.config.cog_instance_sys_file(), 'wb')
-        pickle.dump(m_file, f)
-        f.close()
+        # The table files carry the instance id in their names: without
+        # this file a later open would start a new instance and not find
+        # them. It is written to disk at once, so that the first sync() of
+        # a new home is worth something after a power failure.
+        with open(self.config.cog_instance_sys_file(), 'wb') as f:
+            pickle.dump(m_file, f)
+            f.flush()
+            os.fsync(f.fileno())
         self.logger.info("Cog sys file created.")
         os.mkdir(self.config.cog_data_dir(namespace))
+        db_path = self.config.cog_db_path()
+        self._unsynced_dirs.update(
+            (self.config.cog_instance_sys_dir(), db_path, os.path.dirname(os.path.abspath(db_path))))
         self.logger.info("Database created: " + namespace)
         self.logger.info("done.")
         return instance_id
@@ -135,6 +147,7 @@ class Cog:
     def create_or_load_namespace(self, namespace):
         if not os.path.exists(self.config.cog_data_dir(namespace)):
             os.mkdir(self.config.cog_data_dir(namespace))
+            self._unsynced_dirs.add(self.config.cog_db_path())
             self.logger.info("Created new namespace: " + self.config.cog_data_dir(namespace))
             '''add namespace to dict'''
             self.namespaces[namespace] = {}
@@ -249,23 +262,48 @@ class Cog:
 
     def sync(self):
         """
-        Force flush all pending writes to disk across all tables.
-        Blocks until all flushes are complete.
-        """
-        for name, space in self.namespaces.items():
-            if space is None:
-                continue
-            for table_name, table in space.items():
-                if table:
-                    table.sync()
+        Write everything to disk: all pending writes are handed to the
+        operating system, and every table file written since it was last
+        synced is fsynced. Blocks until that is done.
 
-    def close(self):
-        for name, space in self.namespaces.items():
-            if space is None:
+        What this promises is that the writes made before it returns are on
+        disk when it returns. It is not a transaction: a power failure
+        between two syncs can leave later writes partly on disk.
+        """
+        self._sync_to_disk()
+
+    def _sync_to_disk(self):
+        directories = set()
+        for namespace, space in self.namespaces.items():
+            if not space:
                 continue
-            for name, table in space.items():
-                self.logger.info("closing.. : " + table.table_meta.name)
-                table.close()
+            for table in list(space.values()):
+                if table and table.sync(flush_device=False):
+                    # the table may be new: its files are entries of this directory
+                    directories.add(self.config.cog_data_dir(namespace))
+        directories.update(self._unsynced_dirs)
+        if directories:
+            for path in sorted(directories):  # each of them once
+                _core._fsync_directory(path)
+            self._unsynced_dirs.clear()
+            # once for all of them: see cog.core._flush_device
+            _core._flush_device(self.config.cog_instance_sys_file())
+
+    def close(self, sync=True):
+        """Close every table, writing them to disk first (see sync) unless
+        sync=False, which is for a graph whose files are about to be
+        deleted. If the sync fails the error is raised, and the tables are
+        closed all the same."""
+        try:
+            if sync:
+                self._sync_to_disk()
+        finally:
+            for name, space in self.namespaces.items():
+                if space is None:
+                    continue
+                for name, table in space.items():
+                    self.logger.info("closing.. : " + table.table_meta.name)
+                    table.close(sync=False)
 
     def list_tables(self):
         p = set(())
@@ -277,6 +315,17 @@ class Cog:
         for f in files:
             p.add(f.split("-")[0])
         return list(p)
+
+    def has_table(self, name, namespace=None):
+        """True when the table exists: it is open in this Cog, or its files
+        are on disk. get_table() and use_table() create a table that is not
+        there; a lookup that must not write asks this first.
+        """
+        ns = namespace or self.current_namespace
+        tables = self.namespaces.get(ns)
+        if tables and name in tables:
+            return True
+        return os.path.exists(self.config.cog_index(ns, name, self.instance_id, 0))
 
     def get_table(self, name, namespace=None):
         """Return a Table object without mutating current_table.
@@ -342,7 +391,11 @@ class Cog:
         assert isinstance(data.key, (str, bytes)), "key must be str or bytes."
         assert isinstance(data.value, str), "Only string type is supported."
 
-        cache_key = (self.current_table.table_meta.name, data.key)
+        # The graph is part of the key: two graphs open through one Cog have
+        # tables of the same name, and an entry holds a position in one
+        # graph's store file.
+        table_meta = self.current_table.table_meta
+        cache_key = (table_meta.namespace, table_meta.name, data.key)
 
         # Check cache for deduplication
         if cache_key in self.cache:
@@ -353,8 +406,15 @@ class Cog:
             # Add to existing set
             new_record = Record(data.key, data.value, value_type='l')
             new_record.set_value_link(cache_data.store_position)
-            position = self.current_table.store.save(new_record)
-            self.current_table.indexer.put(new_record.key, position, self.current_table.store)
+            try:
+                position = self.current_table.store.save(new_record)
+                self.current_table.indexer.put(new_record.key, position, self.current_table.store)
+            except BaseException:
+                # The write may or may not have reached the index. What is
+                # remembered about the key can now be older than what the
+                # files hold, so the next put has to read it again.
+                self.cache.pop(cache_key, None)
+                raise
             cache_data.value.add(data.value)
             cache_data.store_position = position
             self.cache.move_to_end(cache_key)
@@ -370,9 +430,22 @@ class Cog:
             self.current_table.indexer.put(new_record.key, position, self.current_table.store)
             self.cache[cache_key] = CacheData(position, {data.value})
         else:
-            # Key exists but not in cache - load full record for deduplication
-            record = self.current_table.indexer.get(data.key, self.current_table.store)
-            existing_values = set(record.value)  # set() works on both list and set
+            if head_record.value_type in ('l', 'u'):
+                # Key exists but not in cache - load full record for deduplication
+                record = self.current_table.indexer.get(data.key, self.current_table.store)
+                existing_values = set(record.value)  # set() works on both list and set
+            else:
+                # A single-value record (written by put_new_edge). Its value
+                # is one string, not a collection of them, and a list record
+                # must not be linked onto it: releases up to 4.0.3 cannot
+                # read such a chain, and fail to load the whole table.
+                # Start a chain that holds the value. The index then points
+                # at the chain, and the old record is left behind like any
+                # other replaced record.
+                first = Record(data.key, head_record.value, value_type='l')
+                head_pos = self.current_table.store.save(first)
+                self.current_table.indexer.put(first.key, head_pos, self.current_table.store)
+                existing_values = {head_record.value}
             if data.value not in existing_values:
                 new_record = Record(data.key, data.value, value_type='l')
                 new_record.set_value_link(head_pos)
@@ -408,10 +481,69 @@ class Cog:
                 yield r
 
     def delete(self, key):
+        # What put_set remembers about the key goes before the index is
+        # touched: if the delete fails part-way, the next put reads the key
+        # again instead of trusting an entry that may be out of date.
+        table_meta = self.current_table.table_meta
+        self.cache.pop((table_meta.namespace, table_meta.name, key), None)
         self.current_table.indexer.delete(key, self.current_table.store)
-        cache_key = (self.current_table.table_meta.name, key)
-        if cache_key in self.cache:
-            del self.cache[cache_key]
+
+    def _replace_values(self, key, values):
+        """Make `values` the whole value chain of key in the current table.
+
+        The new chain is appended to the store first, where nothing refers
+        to it, and handed to the operating system. Only then does one index
+        write move the key from its old chain to the new one. A reader, or a
+        process stopped at any point, finds the key with all of its old
+        values or with all of its new ones.
+
+        (Unlinking the key first and putting the values back one by one
+        loses, when it is cut short, every value not yet put back.)
+        """
+        if not values:
+            self.delete(key)
+            return
+        values = list(dict.fromkeys(values))  # each value once, in the order given
+        table = self.current_table
+        store, indexer = table.store, table.indexer
+        # What put_set remembers about the key is dropped before the index
+        # is touched, as in delete(), and written again once the key is on
+        # its new chain.
+        table_meta = table.table_meta
+        cache_key = (table_meta.namespace, table_meta.name, key)
+        self.cache.pop(cache_key, None)
+        in_batch = store.batch_mode
+        store.batch_mode = True  # the chain is flushed once, below, not once per record
+        try:
+            link = Record.VALUE_LINK_NULL
+            for value in values[:-1]:
+                link = store.save(Record(key, value, value_type='l', value_link=link))
+            # The head carries its key link from the start, so that it is
+            # complete in the file before the index points at it.
+            head = Record(key, values[-1], value_type='l', value_link=link,
+                          key_link=indexer.link_for_new_head(key, store))
+            position = store.save(head)
+        finally:
+            store.batch_mode = in_batch
+        store.flush_buffer()
+        indexer.put(key, position, store)
+        store.flush_buffer()
+
+        self.cache[cache_key] = CacheData(position, set(values))
+        self.cache.move_to_end(cache_key)
+        if len(self.cache) > self.config.LEVEL_2_CACHE_SIZE:
+            self.cache.popitem(last=False)
+
+    def _remove_value(self, key, value):
+        """Remove one value from key's record in the current table."""
+        record = self.get(key)
+        if not record:
+            return
+        if record.value_type == 'l' or record.value_type == 'u':
+            if value in record.value:
+                self._replace_values(key, [v for v in record.value if v != value])
+        elif record.value == value:
+            self.delete(key)  # a single-value record holding exactly this value
 
     def delete_edge(self, vertex1, predicate, vertex2):
         """
@@ -422,38 +554,51 @@ class Cog:
         :return:
         """
         predicate_hashed = hash_predicate(predicate)
-        out_object = self.use_table(predicate_hashed).get(out_nodes(vertex1))
+        if not self.has_table(predicate_hashed):
+            return  # no such predicate: nothing to delete, and no table to create
+        self.use_table(predicate_hashed)
+        self._remove_value(out_nodes(vertex1), vertex2)
+        self._remove_value(in_nodes(vertex2), vertex1)
 
-        # if out vertex1 points to a list, then update else delete.
-        if out_object:
-            if out_object.value_type == 'l':
-                other_values = []
-                for v in out_object.value:
-                    if v != vertex2:
-                        other_values.append(v)
+    def delete_edges(self, predicate, edges):
+        """
+        Deletes many edges of one predicate, in both directions.
 
-                # update: delete and put_set
-                self.use_table(predicate_hashed).delete(out_nodes(vertex1))
-                for ov in other_values:
-                    self.use_table(predicate_hashed).put_set(Record(out_nodes(vertex1), ov))
-            else:
-                self.use_table(predicate_hashed).delete(out_nodes(vertex1))
+        delete_edge() rewrites the whole adjacency record of both endpoints
+        for every edge it removes, so removing d edges that share an endpoint
+        costs O(d^2) writes. This groups the edges by endpoint and rewrites
+        each affected record once.
 
-        in_object = self.use_table(predicate_hashed).get(in_nodes(vertex2))
-        # if in vertex2 points to a list, then update else delete.
-        if in_object:
-            if in_object.value_type == 'l':
-                other_values = []
-                for v in in_object.value:
-                    if v != vertex1:
-                        other_values.append(v)
+        :param predicate: edge predicate
+        :param edges: iterable of (vertex1, vertex2) pairs
+        :return:
+        """
+        predicate_hashed = hash_predicate(predicate)
+        if predicate_hashed not in (self.namespaces.get(self.current_namespace) or {}):
+            return  # no such predicate: nothing to delete, and no table to create
 
-                # update: delete and put_set
-                self.use_table(predicate_hashed).delete(in_nodes(vertex2))
-                for ov in other_values:
-                    self.use_table(predicate_hashed).put_set(Record(in_nodes(vertex2), ov))
-            else:
-                self.use_table(predicate_hashed).delete(in_nodes(vertex2))
+        out_removed = {}
+        in_removed = {}
+        for vertex1, vertex2 in edges:
+            out_removed.setdefault(vertex1, set()).add(vertex2)
+            in_removed.setdefault(vertex2, set()).add(vertex1)
+
+        self.use_table(predicate_hashed)
+        for key_fn, removed in ((out_nodes, out_removed), (in_nodes, in_removed)):
+            for vertex, gone in removed.items():
+                key = key_fn(vertex)
+                record = self.get(key)
+                if not record:
+                    continue
+                if record.value_type == 'l' or record.value_type == 'u':
+                    remaining = [v for v in record.value if v not in gone]
+                    if len(remaining) == len(record.value):
+                        continue  # none of this record's edges are being removed
+                elif record.value in gone:
+                    remaining = []  # single-value record holding a removed edge
+                else:
+                    continue
+                self._replace_values(key, remaining)
 
     def put_node(self, vertex1, predicate, vertex2):
         """
@@ -494,6 +639,14 @@ class Cog:
         self.use_table(self.config.GRAPH_EDGE_SET_TABLE_NAME).put(Record(str(predicate_hashed), predicate))
         self.use_table(self.config.GRAPH_NODE_SET_TABLE_NAME).put(Record(vertex1, ""))
         self.use_table(self.config.GRAPH_NODE_SET_TABLE_NAME).put(Record(vertex2, ""))
+        # Both records are replaced without going through put_set, so what
+        # its dedupe cache holds for them (their values, and the position of
+        # the chain they replace) goes out of date. It is dropped before the
+        # records are written, so that a write that fails leaves nothing
+        # stale behind.
+        namespace = self.current_namespace
+        self.cache.pop((namespace, predicate_hashed, out_nodes(vertex1)), None)
+        self.cache.pop((namespace, predicate_hashed, in_nodes(vertex2)), None)
         self.use_table(predicate_hashed).put(Record(out_nodes(vertex1), vertex2))
         self.use_table(predicate_hashed).put(Record(in_nodes(vertex2), vertex1))
 
@@ -528,24 +681,17 @@ class Cog:
                 old_targets = list(out_object.value)
             else:
                 old_targets = [out_object.value]
-            
-            # Delete vertex1's outgoing edges
-            self.use_table(predicate_hashed).delete(out_nodes(vertex1))
-            
+
             # Remove vertex1 from each old target's incoming edge list
+            # first, while vertex1's own record still names those targets:
+            # if this is cut short, running it again finds them and goes on.
             for old_target in old_targets:
-                in_object = self.use_table(predicate_hashed).get(in_nodes(old_target))
-                if in_object:
-                    if in_object.value_type == 'l' or in_object.value_type == 'u':
-                        # Multi-value: keep all incoming edges except from vertex1
-                        other_sources = [v for v in in_object.value if v != vertex1]
-                        self.use_table(predicate_hashed).delete(in_nodes(old_target))
-                        for src in other_sources:
-                            self.use_table(predicate_hashed).put_set(Record(in_nodes(old_target), src))
-                    else:
-                        # Single value: delete only if it's from vertex1
-                        if in_object.value == vertex1:
-                            self.use_table(predicate_hashed).delete(in_nodes(old_target))
+                if old_target != vertex2:
+                    self._remove_value(in_nodes(old_target), vertex1)
+
+            # Then vertex1's targets become vertex2 alone in one step, so
+            # that vertex1 is never left without a target.
+            self._replace_values(out_nodes(vertex1), [vertex2])
 
         # Create the new edge (both directions)
         self.put_node(vertex1, predicate, vertex2)

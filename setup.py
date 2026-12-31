@@ -2,7 +2,7 @@ from setuptools import setup
 
 setup(
     name='cogdb',
-    version='4.0.3',
+    version='4.1.0',
     description='Persistent Embedded Graph Database',
     url='https://github.com/arun1729/cog',
     project_urls={
@@ -19,9 +19,15 @@ setup(
         'simsimd==6.5.16',
         'websocket-client==1.9.0',
         'certifi==2026.10.23',
+        'rdflib==7.6.0',
     ],
     extras_require={
         'dev': ['pytest==8.4.2', 'pytest-cov==7.1.0'],
+    },
+    entry_points={
+        'rdf.plugins.store': [
+            'cogdb = cog.rdf_store:CogStore',
+        ],
     },
     python_requires='>=3.9',
     zip_safe=False,

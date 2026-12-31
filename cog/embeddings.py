@@ -1,7 +1,9 @@
 import array
+import contextlib
 import math
 import heapq
 import logging
+import threading
 from math import isclose
 
 from cog.core import Record
@@ -16,9 +18,31 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+_lookups = threading.local()
+
+
+@contextlib.contextmanager
+def stored_embeddings_only():
+    """Inside this block, on this thread, sim() and k_nearest() compare with
+    the embeddings that are stored, and do not fetch and store one for a
+    text that has none. The HTTP server evaluates queries inside it: a query
+    is a read, and its text is the client's, not the graph owner's.
+    """
+    previous = getattr(_lookups, "stored_only", False)
+    _lookups.stored_only = True
+    try:
+        yield
+    finally:
+        _lookups.stored_only = previous
+
 
 class EmbeddingMixin:
     """Mixin providing embedding/vector methods for Graph."""
+
+    def _has_embeddings(self):
+        """False while nothing has been stored in the embedding table. A
+        lookup asks this first, so that it does not create the table."""
+        return self.cog.has_table(self.config.EMBEDDING_SET_TABLE_NAME, self.graph_name)
 
     def put_embedding(self, text, embedding):
         """
@@ -39,6 +63,8 @@ class EmbeddingMixin:
         if self._cloud:
             result = self._cloud_client.query_get_embedding(text)
             return result.get("embedding")
+        if not self._has_embeddings():
+            return None
         record = self.cog.use_namespace(self.graph_name).use_table(self.config.EMBEDDING_SET_TABLE_NAME).get(
             text)
         if record is None:
@@ -122,6 +148,8 @@ class EmbeddingMixin:
             return result
         count = 0
         dimensions = None
+        if not self._has_embeddings():
+            return {"count": count, "dimensions": dimensions}
         # Scan the embedding table directly
         self.cog.use_namespace(self.graph_name).use_table(self.config.EMBEDDING_SET_TABLE_NAME)
         for r in self.cog.scanner():
@@ -367,7 +395,7 @@ class EmbeddingMixin:
     def _auto_embed(self, text):
         """Auto-fetch and store embedding for a text string if missing.
         Only active after vectorize() has been explicitly called."""
-        if not self._vectorize_configured:
+        if not self._vectorize_configured or getattr(_lookups, "stored_only", False):
             return
         if self.get_embedding(text) is not None:
             return

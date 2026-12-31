@@ -198,3 +198,92 @@ class TestUse(unittest.TestCase):
 
 if __name__ == '__main__':
     unittest.main()
+
+
+class TestGraphsBehindOneHandleStayApart(unittest.TestCase):
+    """Two graphs reached through one handle must not see each other's
+    writes, even for the same vertex and predicate."""
+
+    def setUp(self):
+        self.home = "/tmp/" + DIR_NAME + "Apart"
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def tearDown(self):
+        shutil.rmtree(self.home, ignore_errors=True)
+
+    def open(self, name, **kwargs):
+        from cog.config import CogConfig
+        config = CogConfig(COG_HOME="home", COG_PATH_PREFIX=self.home)
+        # Other test modules set the module-level CUSTOM_COG_DB_PATH and leave it set;
+        # a CogConfig copies it at construction and it overrides the path given here.
+        config.CUSTOM_COG_DB_PATH = None
+        return Graph(name, config=config, **kwargs)
+
+    @staticmethod
+    def follows(g, vertex):
+        return sorted(r["id"] for r in g.v(vertex).out("follows").all()["result"])
+
+    def test_the_same_edge_can_be_put_in_both_graphs(self):
+        g = self.open("A")
+        g.put("alice", "follows", "bob")
+        g.use("B")
+        g.put("alice", "follows", "bob")      # was dropped: A already had it
+        self.assertEqual(self.follows(g, "alice"), ["bob"])
+        g.put("alice", "follows", "carol")
+        g.use("A")
+        g.put("alice", "follows", "carol")    # was dropped: B already had it
+        self.assertEqual(self.follows(g, "alice"), ["bob", "carol"])
+        g.delete("alice", "follows", "bob")   # A only
+        g.close()
+        for memory_view in (True, False):
+            for name, expected in (("A", ["carol"]), ("B", ["bob", "carol"])):
+                h = self.open(name, use_memory_view=memory_view)   # B used to hang here
+                self.assertEqual(self.follows(h, "alice"), expected)
+                self.assertEqual(sorted(r["id"] for r in h.v("carol").inc("follows").all()["result"]), ["alice"])
+                h.close()
+
+    def test_batches_and_deletes_after_use(self):
+        g = self.open("A")
+        g.put_batch([("s%d" % i, "follows", "t%d" % (i % 3)) for i in range(30)])
+        g.use("B")
+        g.put_batch([("s%d" % i, "follows", "t%d" % (i % 3)) for i in range(0, 30, 2)])
+        g.delete_batch([("s0", "follows", "t0"), ("s2", "follows", "t2")])
+        g.use("A")
+        g.delete("s1", "follows", "t1")
+        g.close()
+        a = self.open("A")
+        b = self.open("B")
+        self.assertEqual(len(a.triples()), 29)
+        self.assertEqual(len(b.triples()), 13)
+        self.assertEqual(self.follows(a, "s0"), ["t0"])
+        self.assertEqual(self.follows(b, "s0"), [])
+        self.assertEqual(self.follows(a, "s1"), [])
+        a.close()
+        b.close()
+
+    def test_loading_into_another_graph_leaves_the_handle_on_its_own(self):
+        import os
+        path = os.path.join(self.home, "more.nt")
+        g = self.open("A")
+        g.put("alice", "follows", "bob")
+        g.put("alice", "follows", "carol")
+        with open(path, "w") as f:
+            f.write("alice follows bob\nalice follows dave\nerin likes frank\n")
+        g.load_triples(path, graph_name="other")
+        self.assertEqual(g.graph_name, "A")
+        g.delete("alice", "follows", "bob")   # used to delete from "other"
+        self.assertEqual(self.follows(g, "alice"), ["carol"])
+        self.assertEqual(sorted(r["id"] for r in g.v("alice").out().all()["result"]), ["carol"])
+        g.put("alice", "follows", "gina")
+        g.close()
+        a = self.open("A")
+        other = self.open("other")
+        self.assertEqual(self.follows(a, "alice"), ["carol", "gina"])
+        self.assertEqual(self.follows(other, "alice"), ["bob", "dave"])
+        self.assertEqual(sorted(r["id"] for r in other.v("erin").out("likes").all()["result"]), ["frank"])
+        a.close()
+        other.close()
+
+
+if __name__ == "__main__":
+    unittest.main()
